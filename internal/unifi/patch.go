@@ -168,32 +168,61 @@ func PatchRow(entry map[string]any, keys pia.KeyPair, peer pia.AddKeyResult, ren
 		return nil, nil, err
 	}
 
+	var changes []string
 	if assessment.Mode == "file" {
-		next["ip_subnet"] = peer.PeerIP + "/32"
+		newSubnet := peer.PeerIP + "/32"
+		changes = appendValueChange(changes, entry, "ip_subnet", newSubnet)
+		next["ip_subnet"] = newSubnet
+		if rowString(entry, "wireguard_client_configuration_file") != renderedConf {
+			changes = append(changes, "wireguard_client_configuration_file (redacted)")
+		}
 		next["wireguard_client_configuration_file"] = renderedConf
 		if strings.TrimSpace(rowString(next, "wireguard_client_configuration_filename")) == "" {
-			next["wireguard_client_configuration_filename"] = pia.ConfigFileName(regionID)
+			fileName := pia.ConfigFileName(regionID)
+			changes = appendValueChange(changes, entry, "wireguard_client_configuration_filename", fileName)
+			next["wireguard_client_configuration_filename"] = fileName
 		}
-		return next, describeChanges(entry, next), nil
+		sort.Strings(changes)
+		return next, changes, nil
 	}
 
+	if rowString(entry, "x_wireguard_private_key") != keys.PrivateKey {
+		changes = append(changes, "x_wireguard_private_key (redacted)")
+	}
 	next["x_wireguard_private_key"] = keys.PrivateKey
+	if rowString(entry, "wireguard_client_peer_public_key") != peer.ServerKey {
+		changes = append(changes, "wireguard_client_peer_public_key (redacted)")
+	}
 	next["wireguard_client_peer_public_key"] = peer.ServerKey
+	changes = appendValueChange(changes, entry, "wireguard_client_peer_ip", peer.ServerIP)
 	next["wireguard_client_peer_ip"] = peer.ServerIP
-	next["wireguard_client_peer_port"] = json.Number(fmt.Sprintf("%d", peer.ServerPort))
-	next["ip_subnet"] = peer.PeerIP + "/32"
+	newPort := json.Number(fmt.Sprintf("%d", peer.ServerPort))
+	changes = appendValueChange(changes, entry, "wireguard_client_peer_port", newPort)
+	next["wireguard_client_peer_port"] = newPort
+	newSubnet := peer.PeerIP + "/32"
+	changes = appendValueChange(changes, entry, "ip_subnet", newSubnet)
+	next["ip_subnet"] = newSubnet
 
 	if _, ok := entry["wireguard_public_key"]; ok {
+		if rowString(entry, "wireguard_public_key") != keys.PublicKey {
+			changes = append(changes, "wireguard_public_key (redacted)")
+		}
 		next["wireguard_public_key"] = keys.PublicKey
 	}
 	if _, ok := entry["wireguard_client_configuration_file"]; ok {
+		if rowString(entry, "wireguard_client_configuration_file") != renderedConf {
+			changes = append(changes, "wireguard_client_configuration_file (redacted)")
+		}
 		next["wireguard_client_configuration_file"] = renderedConf
 		if strings.TrimSpace(rowString(next, "wireguard_client_configuration_filename")) == "" {
-			next["wireguard_client_configuration_filename"] = pia.ConfigFileName(regionID)
+			fileName := pia.ConfigFileName(regionID)
+			changes = appendValueChange(changes, entry, "wireguard_client_configuration_filename", fileName)
+			next["wireguard_client_configuration_filename"] = fileName
 		}
 	}
 
-	return next, describeChanges(entry, next), nil
+	sort.Strings(changes)
+	return next, changes, nil
 }
 
 // VerifyEcho confirms that any critical fields echoed by UniFi match what we sent.
@@ -251,26 +280,13 @@ func redactStatus(v any) string {
 	return "<redacted>"
 }
 
-func describeChanges(before, after map[string]any) []string {
-	keys := make([]string, 0, len(after))
-	for k := range after {
-		keys = append(keys, k)
+func appendValueChange(changes []string, before map[string]any, field string, after any) []string {
+	bJSON, _ := json.Marshal(before[field])
+	aJSON, _ := json.Marshal(after)
+	if bytes.Equal(bJSON, aJSON) {
+		return changes
 	}
-	sort.Strings(keys)
-	var changes []string
-	for _, k := range keys {
-		bJSON, _ := json.Marshal(before[k])
-		aJSON, _ := json.Marshal(after[k])
-		if bytes.Equal(bJSON, aJSON) {
-			continue
-		}
-		if secretFields[k] || strings.Contains(strings.ToLower(k), "key") {
-			changes = append(changes, k+" (redacted)")
-		} else {
-			changes = append(changes, fmt.Sprintf("%s: %s -> %s", k, string(bJSON), string(aJSON)))
-		}
-	}
-	return changes
+	return append(changes, fmt.Sprintf("%s: %s -> %s", field, string(bJSON), string(aJSON)))
 }
 
 func looksRedacted(v any) bool {

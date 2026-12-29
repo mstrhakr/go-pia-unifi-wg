@@ -3,6 +3,7 @@ package pia
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
 	_ "embed"
@@ -10,7 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math/rand"
+	"math/big"
 	"net"
 	"net/http"
 	"net/url"
@@ -98,7 +99,7 @@ func NewClient(timeout time.Duration) *Client {
 		CACertPEM:     embeddedPIACAPEM,
 		HTTPClient:    &http.Client{Timeout: timeout},
 		Timeout:       timeout,
-		RandPerm:      rand.Perm,
+		RandPerm:      cryptoPerm,
 	}
 }
 
@@ -328,13 +329,17 @@ func (c *Client) AddKey(ctx context.Context, token, pubKey string, server WireGu
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return AddKeyResult{}, fmt.Errorf("build addKey request: %w", err)
+		return AddKeyResult{}, fmt.Errorf("build addKey request for %s failed", server.CN)
 	}
 	req.Header.Set("Accept", "application/json")
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return AddKeyResult{}, fmt.Errorf("addKey request to %s failed: %w", server.CN, err)
+		var ue *url.Error
+		if errors.As(err, &ue) && ue.Err != nil {
+			return AddKeyResult{}, fmt.Errorf("addKey request to %s failed: %w", server.CN, ue.Err)
+		}
+		return AddKeyResult{}, fmt.Errorf("addKey request to %s failed", server.CN)
 	}
 	defer resp.Body.Close()
 
@@ -412,7 +417,7 @@ func (c *Client) Provision(ctx context.Context, username, password string, regio
 
 	permFn := c.RandPerm
 	if permFn == nil {
-		permFn = rand.Perm
+		permFn = cryptoPerm
 	}
 	order := permFn(len(region.Servers))
 	attempts := len(order)
@@ -464,4 +469,24 @@ func readBounded(r io.Reader) ([]byte, error) {
 		return nil, errors.New("response exceeded maximum allowed size")
 	}
 	return data, nil
+}
+
+func cryptoPerm(n int) []int {
+	if n <= 0 {
+		return nil
+	}
+	perm := make([]int, n)
+	for i := range perm {
+		perm[i] = i
+	}
+	for i := n - 1; i > 0; i-- {
+		jBig, err := rand.Int(rand.Reader, big.NewInt(int64(i+1)))
+		if err != nil {
+			// If CSPRNG fails, preserve current order rather than falling back to math/rand.
+			break
+		}
+		j := int(jBig.Int64())
+		perm[i], perm[j] = perm[j], perm[i]
+	}
+	return perm
 }

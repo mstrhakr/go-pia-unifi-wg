@@ -188,6 +188,12 @@ func TestTLSPinningLeafAndCA(t *testing.T) {
 	}
 }
 
+func TestCustomVerifyTLSConfigRequiresCallback(t *testing.T) {
+	if _, err := newCustomVerifyTLSConfig("example.com", nil); err == nil {
+		t.Fatal("expected error when custom TLS verify callback is nil")
+	}
+}
+
 func TestClientEndpointsAndMetaRC(t *testing.T) {
 	var putBody map[string]any
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -293,8 +299,12 @@ func TestPatchRowFileAndManualModes(t *testing.T) {
 	if patched["custom_field"] != "keep-me" || patched["ip_subnet"] != "10.50.60.70/32" {
 		t.Fatalf("unexpected patched file row: %+v", patched)
 	}
-	if strings.Contains(strings.Join(changes, "\n"), newKeys.PrivateKey) {
+	joinedChanges := strings.Join(changes, "\n")
+	if strings.Contains(joinedChanges, newKeys.PrivateKey) {
 		t.Fatal("private key leaked into changes summary")
+	}
+	if !strings.Contains(joinedChanges, "wireguard_client_configuration_file (redacted)") {
+		t.Fatalf("missing redacted file config entry in changes: %v", changes)
 	}
 
 	// Echo mismatch detection.
@@ -316,12 +326,19 @@ func TestPatchRowFileAndManualModes(t *testing.T) {
 		"wireguard_client_peer_port":       json.Number("1337"),
 		"ip_subnet":                        "10.0.0.2/32",
 	}
-	patchedManual, _, err := PatchRow(manualRow, newKeys, peer, newConf, "us_east")
+	patchedManual, manualChanges, err := PatchRow(manualRow, newKeys, peer, newConf, "us_east")
 	if err != nil {
 		t.Fatalf("PatchRow(manual) error = %v", err)
 	}
 	if patchedManual["x_wireguard_private_key"] != newKeys.PrivateKey || patchedManual["wireguard_public_key"] != newKeys.PublicKey {
 		t.Fatal("manual keys not updated")
+	}
+	joinedManualChanges := strings.Join(manualChanges, "\n")
+	if strings.Contains(joinedManualChanges, newKeys.PrivateKey) {
+		t.Fatal("private key leaked into manual changes summary")
+	}
+	if !strings.Contains(joinedManualChanges, "x_wireguard_private_key (redacted)") {
+		t.Fatalf("missing redacted private key entry in manual changes: %v", manualChanges)
 	}
 
 	manualRow["wireguard_client_preshared_key_enabled"] = true
