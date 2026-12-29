@@ -1,7 +1,6 @@
-FROM --platform=$BUILDPLATFORM golang:1.24-alpine AS build
-RUN apk add --no-cache ca-certificates
+FROM --platform=$BUILDPLATFORM golang:1.27.5@sha256:3e9fdd830830e9c6005d172aefd8a14aa1fd193c9975c6cb244b7810173f6d1a AS build
 WORKDIR /src
-COPY go.mod ./
+COPY go.* ./
 RUN go mod download
 COPY . .
 ARG TARGETOS
@@ -16,7 +15,7 @@ RUN --mount=type=cache,target=/root/.cache/go-build \
     -o /server ./cmd/server
 
 FROM scratch
-COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
 COPY --from=build /server /server
 USER 65532:65532
 EXPOSE 8080
