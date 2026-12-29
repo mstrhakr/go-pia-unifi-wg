@@ -3,10 +3,10 @@
   <div class="status-row">
     <div>
       <span class="label">Tunnel</span>
-      <strong>{{if .TargetClient}}{{.TargetClient}}{{else}}Unresolved{{end}}</strong>
+      <strong>{{if .TargetClient}}{{.TargetClient}}{{else}}Unconfigured{{end}}</strong>
       {{if .TargetMode}}<span class="muted">({{.TargetMode}})</span>{{end}}
     </div>
-    <span class="badge badge-{{.StatusClass}}">{{.TunnelStatus}}</span>
+    <span class="badge badge-{{.StatusClass}}" role="status" aria-live="polite">{{.TunnelStatus}}</span>
   </div>
 
   {{if .TunnelNotes}}
@@ -20,11 +20,11 @@
     </div>
     <div>
       <dt>Current Server</dt>
-      <dd>{{if .CurrentServerCN}}{{.CurrentServerCN}}{{else}}—{{end}}</dd>
+      <dd id="current-server">{{if .CurrentServerCN}}{{.CurrentServerCN}}{{else}}—{{end}}</dd>
     </div>
     <div>
       <dt>Endpoint</dt>
-      <dd>{{if .CurrentEndpoint}}{{.CurrentEndpoint}}{{else}}—{{end}}</dd>
+      <dd id="current-endpoint">{{if .CurrentEndpoint}}{{.CurrentEndpoint}}{{else}}—{{end}}</dd>
     </div>
     <div>
       <dt>Tunnel IP</dt>
@@ -62,7 +62,7 @@
   {{end}}
 
   <form method="post" action="/actions/rotate" hx-post="/actions/rotate" hx-target="#status-panel" hx-swap="innerHTML" hx-disabled-elt="find button">
-    <button type="submit"{{if .Rotating}} disabled{{end}}>{{if .Rotating}}Rotating…{{else}}Rotate Now{{end}}</button>
+    <button type="submit"{{if or .Rotating .DisableRotate}} disabled{{end}}>{{if .Rotating}}Rotating…{{else}}Rotate Now{{end}}</button>
   </form>
 </section>
 

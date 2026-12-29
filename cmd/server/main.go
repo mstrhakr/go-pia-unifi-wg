@@ -55,15 +55,18 @@ func main() {
 		return
 	}
 
-	mode := config.ModeDaemon
+	var (
+		cfg config.Config
+		err error
+	)
 	switch {
 	case *diagnose:
-		mode = config.ModeDiagnose
+		cfg, err = config.Load(config.ModeDiagnose)
 	case *once:
-		mode = config.ModeOnce
+		cfg, err = config.Load(config.ModeOnce)
+	default:
+		cfg, err = config.LoadDaemon()
 	}
-
-	cfg, err := config.Load(mode)
 	if err != nil {
 		slog.Error("configuration failed", "error", err)
 		os.Exit(1)
@@ -183,31 +186,68 @@ func runOnce(ctx context.Context, cfg config.Config, logger *slog.Logger, dryRun
 }
 
 func runDaemon(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
-	uniFiClient, err := newUniFiClient(cfg)
-	if err != nil {
-		return err
-	}
-	piaClient := pia.NewClient(cfg.HTTPTimeout)
-	daemon := watchdog.New(cfg, piaClient, uniFiClient, logger)
+	var (
+		handler    http.Handler
+		daemonDone chan struct{}
+	)
 
-	daemonDone := make(chan struct{})
-	go func() {
-		defer close(daemonDone)
-		daemon.Run(ctx)
-	}()
+	switch {
+	case cfg.DemoMode:
+		logger.Info("starting in DEMO_MODE with deterministic in-memory backends")
+		piaClient, uniFiClient := newDemoBackends()
+		daemon := watchdog.New(cfg, piaClient, uniFiClient, logger)
+		// Perform one initial sync so the dashboard opens with populated server/endpoint fields.
+		_ = daemon.TriggerRotate(ctx, "startup")
+		daemonDone = make(chan struct{})
+		go func() {
+			defer close(daemonDone)
+			daemon.Run(ctx)
+		}()
+		handler = web.Handler(daemon.Snapshot, daemon.TriggerRotate)
+
+	case !cfg.IsConfigured():
+		logger.Warn("starting in unconfigured standby mode; set required env vars to enable watchdog",
+			"missing", cfg.Missing)
+		standby := func() watchdog.Snapshot {
+			return watchdog.Snapshot{
+				TunnelStatus:     "UNCONFIGURED",
+				FailureThreshold: cfg.FailureThreshold,
+				Events: []watchdog.Event{{
+					At:      time.Now().UTC(),
+					Level:   "warn",
+					Message: "Set " + strings.Join(cfg.Missing, ", ") + " to enable sync and monitoring.",
+				}},
+			}
+		}
+		handler = web.Handler(standby, nil)
+
+	default:
+		uniFiClient, err := newUniFiClient(cfg)
+		if err != nil {
+			return err
+		}
+		piaClient := pia.NewClient(cfg.HTTPTimeout)
+		daemon := watchdog.New(cfg, piaClient, uniFiClient, logger)
+		daemonDone = make(chan struct{})
+		go func() {
+			defer close(daemonDone)
+			daemon.Run(ctx)
+		}()
+		handler = web.Handler(daemon.Snapshot, daemon.TriggerRotate)
+	}
 
 	server := &http.Server{
 		Addr:              cfg.Addr,
-		Handler:           web.Handler(daemon.Snapshot, daemon.TriggerRotate),
+		Handler:           handler,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
-		WriteTimeout:      15 * time.Second,
+		WriteTimeout:      35 * time.Second,
 		IdleTimeout:       60 * time.Second,
 		MaxHeaderBytes:    1 << 20,
 	}
 	serverErr := make(chan error, 1)
 	go func() { serverErr <- server.ListenAndServe() }()
-	logger.Info("daemon starting", "addr", cfg.Addr, "client", cfg.UniFiVPNClient, "regions", cfg.PIARegions)
+	logger.Info("daemon starting", "addr", cfg.Addr, "client", cfg.UniFiVPNClient, "regions", cfg.PIARegions, "demo", cfg.DemoMode, "configured", cfg.IsConfigured())
 
 	select {
 	case err := <-serverErr:
@@ -222,7 +262,9 @@ func runDaemon(ctx context.Context, cfg config.Config, logger *slog.Logger) erro
 		if err := <-serverErr; !errors.Is(err, http.ErrServerClosed) {
 			return err
 		}
-		<-daemonDone
+		if daemonDone != nil {
+			<-daemonDone
+		}
 		logger.Info("daemon stopped")
 		return nil
 	}

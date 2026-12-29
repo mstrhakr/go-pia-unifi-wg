@@ -92,10 +92,20 @@ func TestRotateActionCSRFProtection(t *testing.T) {
 		t.Fatalf("cross-origin POST status = %d, want 403", badRec.Code)
 	}
 
-	// Same-origin htmx request allowed.
+	// Cross-site Sec-Fetch-Site must be rejected even without Origin.
+	sfsBad := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/actions/rotate", nil)
+	sfsBad.Host = "127.0.0.1:8080"
+	sfsBad.Header.Set("Sec-Fetch-Site", "cross-site")
+	sfsBadRec := httptest.NewRecorder()
+	h.ServeHTTP(sfsBadRec, sfsBad)
+	if sfsBadRec.Code != http.StatusForbidden {
+		t.Fatalf("cross-site Sec-Fetch-Site POST status = %d, want 403", sfsBadRec.Code)
+	}
+
+	// Same-origin htmx request (and Origin: null from Referrer-Policy: no-referrer) allowed.
 	okReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/actions/rotate", nil)
 	okReq.Host = "127.0.0.1:8080"
-	okReq.Header.Set("Origin", "http://127.0.0.1:8080")
+	okReq.Header.Set("Origin", "null")
 	okReq.Header.Set("Sec-Fetch-Site", "same-origin")
 	okReq.Header.Set("HX-Request", "true")
 	okRec := httptest.NewRecorder()

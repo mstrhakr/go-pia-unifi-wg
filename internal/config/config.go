@@ -56,6 +56,13 @@ type Config struct {
 	StaleRxThreshold time.Duration
 	SyncOnStartup    bool
 	HTTPTimeout      time.Duration
+	DemoMode         bool
+	Missing          []string
+}
+
+// IsConfigured reports whether all required VPN and UniFi settings are present (or DemoMode is active).
+func (c Config) IsConfigured() bool {
+	return c.DemoMode || len(c.Missing) == 0
 }
 
 // LoadServerOnly loads only the HTTP address and log level (used by -healthcheck).
@@ -66,6 +73,72 @@ func LoadServerOnly() (Config, error) {
 // Load reads and validates configuration from process environment variables.
 func Load(mode Mode) (Config, error) {
 	return LoadFrom(mode, os.Getenv, os.ReadFile)
+}
+
+// LoadDaemon loads configuration for the long-running daemon. When DEMO_MODE=true,
+// or when no PIA/UniFi credentials are set at all, it succeeds in demo or unconfigured
+// standby mode so liveness probes and Playwright tests can run without live secrets.
+// Partial or malformed configuration still returns an error.
+func LoadDaemon() (Config, error) {
+	return LoadDaemonFrom(os.Getenv, os.ReadFile)
+}
+
+// LoadDaemonFrom loads daemon configuration using injected env and file readers.
+func LoadDaemonFrom(getenv func(string) string, readFile func(string) ([]byte, error)) (Config, error) {
+	demo, err := parseBoolEnv(getenv, "DEMO_MODE", false)
+	if err != nil {
+		return Config{}, err
+	}
+	if demo {
+		cfg, err := loadServer(getenv)
+		if err != nil {
+			return Config{}, err
+		}
+		cfg.DemoMode = true
+		cfg.UniFiVPNClient = "PIA WireGuard (Demo)"
+		cfg.PIARegions = []string{"us_east"}
+		cfg.PIADNS = DefaultPIADNS
+		cfg.UniFiSite = DefaultUniFiSite
+		cfg.HealthInterval = 30 * time.Second
+		cfg.FailureThreshold = DefaultFailureThreshold
+		cfg.RefreshInterval = DefaultRefreshInterval
+		cfg.RotationCooldown = DefaultRotationCooldown
+		cfg.HTTPTimeout = DefaultHTTPTimeout
+		return cfg, nil
+	}
+
+	cfg, err := LoadFrom(ModeDaemon, getenv, readFile)
+	if err == nil {
+		return cfg, nil
+	}
+
+	// Only enter unconfigured standby when zero VPN/UniFi identifiers or secrets were provided.
+	if getenv("UNIFI_URL") == "" &&
+		getenv("UNIFI_API_KEY") == "" &&
+		getenv("UNIFI_API_KEY_FILE") == "" &&
+		getenv("UNIFI_VPN_CLIENT") == "" &&
+		getenv("PIA_USERNAME") == "" &&
+		getenv("PIA_USERNAME_FILE") == "" &&
+		getenv("PIA_PASSWORD") == "" &&
+		getenv("PIA_PASSWORD_FILE") == "" &&
+		getenv("PIA_REGION") == "" {
+		standby, sErr := loadServer(getenv)
+		if sErr != nil {
+			return Config{}, sErr
+		}
+		standby.Missing = []string{
+			"PIA_USERNAME", "PIA_PASSWORD", "PIA_REGION",
+			"UNIFI_URL", "UNIFI_API_KEY", "UNIFI_VPN_CLIENT",
+		}
+		standby.FailureThreshold = DefaultFailureThreshold
+		standby.HealthInterval = DefaultHealthInterval
+		standby.RefreshInterval = DefaultRefreshInterval
+		standby.RotationCooldown = DefaultRotationCooldown
+		standby.HTTPTimeout = DefaultHTTPTimeout
+		return standby, nil
+	}
+
+	return Config{}, err
 }
 
 // LoadFrom reads and validates configuration using injected env and file readers.

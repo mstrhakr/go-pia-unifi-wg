@@ -131,3 +131,25 @@ func TestLoadValidationErrors(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadDaemonDemoAndStandby(t *testing.T) {
+	demo, err := LoadDaemonFrom(mapEnv(map[string]string{"DEMO_MODE": "true", "APP_ADDR": "127.0.0.1:18080"}), mapFiles(nil))
+	if err != nil {
+		t.Fatalf("DEMO_MODE error = %v", err)
+	}
+	if !demo.DemoMode || !demo.IsConfigured() {
+		t.Fatalf("expected demo configured state: %+v", demo)
+	}
+
+	standby, err := LoadDaemonFrom(mapEnv(map[string]string{}), mapFiles(nil))
+	if err != nil {
+		t.Fatalf("standby LoadDaemonFrom() error = %v", err)
+	}
+	if standby.IsConfigured() || len(standby.Missing) == 0 {
+		t.Fatalf("expected unconfigured standby: %+v", standby)
+	}
+
+	if _, err := LoadDaemonFrom(mapEnv(map[string]string{"UNIFI_URL": "https://192.168.1.1"}), mapFiles(nil)); err == nil {
+		t.Fatal("expected error for partial daemon configuration")
+	}
+}

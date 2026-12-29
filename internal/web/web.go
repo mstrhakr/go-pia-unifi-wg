@@ -42,6 +42,7 @@ type statusView struct {
 	NextRefreshText  string
 	HasCounters      bool
 	CountersText     string
+	DisableRotate    bool
 	Events           []eventView
 }
 
@@ -55,7 +56,9 @@ func Handler(state StateProvider, rotate RotateFunc) http.Handler {
 
 	renderTemplate := func(w http.ResponseWriter, name string, snap watchdog.Snapshot) {
 		var buf bytes.Buffer
-		if err := pages.ExecuteTemplate(&buf, name, buildView(snap)); err != nil {
+		view := buildView(snap)
+		view.DisableRotate = rotate == nil
+		if err := pages.ExecuteTemplate(&buf, name, view); err != nil {
 			http.Error(w, "Unable to render page", http.StatusInternalServerError)
 			return
 		}
@@ -69,6 +72,7 @@ func Handler(state StateProvider, rotate RotateFunc) http.Handler {
 		renderTemplate(w, "page", state())
 	})
 	mux.HandleFunc("GET /partials/status", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Vary", "HX-Request")
 		renderTemplate(w, "status", state())
 	})
 	mux.HandleFunc("POST /actions/rotate", func(w http.ResponseWriter, r *http.Request) {
@@ -77,16 +81,14 @@ func Handler(state StateProvider, rotate RotateFunc) http.Handler {
 			return
 		}
 		if rotate != nil {
-			go func() {
-				ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-				defer cancel()
-				err := rotate(ctx, "manual")
-				if errors.Is(err, watchdog.ErrRotationInProgress) {
-					return
-				}
-			}()
+			ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+			defer cancel()
+			if err := rotate(ctx, "manual"); err != nil && !errors.Is(err, watchdog.ErrRotationInProgress) {
+				// Error is recorded in the snapshot and rendered inside the status alert banner.
+			}
 		}
 		if r.Header.Get("HX-Request") == "true" {
+			w.Header().Set("Vary", "HX-Request")
 			renderTemplate(w, "status", state())
 			return
 		}
@@ -103,15 +105,18 @@ func Handler(state StateProvider, rotate RotateFunc) http.Handler {
 
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		snap := state()
+		configured := snap.TunnelStatus != "UNCONFIGURED"
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
 		_ = json.NewEncoder(w).Encode(struct {
 			Status              string `json:"status"`
+			Configured          bool   `json:"configured"`
 			TunnelStatus        string `json:"tunnel_status"`
 			Rotating            bool   `json:"rotating"`
 			ConsecutiveFailures int    `json:"consecutive_failures"`
 		}{
 			Status:              "ok",
+			Configured:          configured,
 			TunnelStatus:        snap.TunnelStatus,
 			Rotating:            snap.Rotating,
 			ConsecutiveFailures: snap.ConsecutiveFailures,
@@ -126,18 +131,23 @@ func Handler(state StateProvider, rotate RotateFunc) http.Handler {
 	})
 }
 
-// isSameOrigin enforces Go 1.24-compatible CSRF protection using Fetch Metadata and Origin headers.
+// isSameOrigin enforces Go 1.24-compatible CSRF protection matching Go 1.25's
+// CrossOriginProtection algorithm: trust Sec-Fetch-Site when present (browsers
+// with Referrer-Policy: no-referrer may send Origin: null on same-origin form
+// POSTs), and fall back to comparing Origin against Host when absent.
 func isSameOrigin(r *http.Request) bool {
-	if sfs := r.Header.Get("Sec-Fetch-Site"); sfs != "" && sfs != "same-origin" && sfs != "none" {
+	switch r.Header.Get("Sec-Fetch-Site") {
+	case "same-origin", "none":
+		return true
+	case "":
+		if origin := r.Header.Get("Origin"); origin != "" {
+			u, err := url.Parse(origin)
+			return err == nil && strings.EqualFold(u.Host, r.Host)
+		}
+		return true
+	default:
 		return false
 	}
-	if origin := r.Header.Get("Origin"); origin != "" {
-		u, err := url.Parse(origin)
-		if err != nil || !strings.EqualFold(u.Host, r.Host) {
-			return false
-		}
-	}
-	return true
 }
 
 func buildView(snap watchdog.Snapshot) statusView {
@@ -145,7 +155,7 @@ func buildView(snap watchdog.Snapshot) statusView {
 	switch strings.ToUpper(snap.TunnelStatus) {
 	case "CONNECTED":
 		class = "ok"
-	case "CONNECTING":
+	case "CONNECTING", "UNCONFIGURED":
 		class = "warn"
 	case "DISCONNECTED", "MISSING":
 		class = "bad"
