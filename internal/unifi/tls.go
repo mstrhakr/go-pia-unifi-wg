@@ -41,21 +41,16 @@ func NewTLSConfig(targetHost, certPath, certSHA256 string) (*tls.Config, error) 
 		if err != nil {
 			return nil, fmt.Errorf("invalid UniFi certificate fingerprint: %w", err)
 		}
-		return &tls.Config{
-			MinVersion: tls.VersionTLS12,
-			// Verification is enforced strictly in VerifyPeerCertificate against the pinned leaf digest.
-			InsecureSkipVerify: true, //nolint:gosec
-			VerifyPeerCertificate: func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
-				if len(rawCerts) == 0 {
-					return errors.New("UniFi console presented no TLS certificate")
-				}
-				sum := sha256.Sum256(rawCerts[0])
-				if subtle.ConstantTimeCompare(sum[:], pinned) != 1 {
-					return fmt.Errorf("UniFi certificate SHA-256 mismatch (got %s)", formatFingerprint(sum[:]))
-				}
-				return nil
-			},
-		}, nil
+		return newCustomVerifyTLSConfig(targetHost, func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
+			if len(rawCerts) == 0 {
+				return errors.New("UniFi console presented no TLS certificate")
+			}
+			sum := sha256.Sum256(rawCerts[0])
+			if subtle.ConstantTimeCompare(sum[:], pinned) != 1 {
+				return fmt.Errorf("UniFi certificate SHA-256 mismatch (got %s)", formatFingerprint(sum[:]))
+			}
+			return nil
+		})
 	}
 
 	if certPath != "" {
@@ -103,43 +98,72 @@ func NewTLSConfigFromPEM(targetHost string, pemBytes []byte) (*tls.Config, error
 		return nil, errors.New("UniFi certificate PEM contained no CERTIFICATE blocks")
 	}
 
+	return newCustomVerifyTLSConfig(targetHost, func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
+		if len(rawCerts) == 0 {
+			return errors.New("UniFi console presented no TLS certificate")
+		}
+		leafSum := sha256.Sum256(rawCerts[0])
+		for _, pin := range pinnedDigests {
+			if subtle.ConstantTimeCompare(leafSum[:], pin) == 1 {
+				return nil
+			}
+		}
+
+		// Not an exact leaf pin match; try verifying as a chain against the private CA pool.
+		leaf, err := x509.ParseCertificate(rawCerts[0])
+		if err != nil {
+			return fmt.Errorf("parse UniFi server certificate: %w", err)
+		}
+		intermediates := x509.NewCertPool()
+		for _, raw := range rawCerts[1:] {
+			if ic, err := x509.ParseCertificate(raw); err == nil {
+				intermediates.AddCert(ic)
+			}
+		}
+		opts := x509.VerifyOptions{
+			Roots:         pool,
+			Intermediates: intermediates,
+			DNSName:       targetHost,
+		}
+		if _, err := leaf.Verify(opts); err != nil {
+			return fmt.Errorf("UniFi certificate did not match pinned cert or CA (got %s): %w", formatFingerprint(leafSum[:]), err)
+		}
+		return nil
+	})
+}
+
+func newCustomVerifyTLSConfig(targetHost string, verifyPeer func(rawCerts [][]byte, verifiedChains [][]*x509.Certificate) error) (*tls.Config, error) {
+	if verifyPeer == nil {
+		return nil, errors.New("custom TLS verification callback is required")
+	}
 	return &tls.Config{
 		MinVersion: tls.VersionTLS12,
-		// Verification is enforced strictly in VerifyPeerCertificate: exact leaf pin OR verified chain to pool.
-		InsecureSkipVerify: true, //nolint:gosec
-		VerifyPeerCertificate: func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
-			if len(rawCerts) == 0 {
-				return errors.New("UniFi console presented no TLS certificate")
-			}
-			leafSum := sha256.Sum256(rawCerts[0])
-			for _, pin := range pinnedDigests {
-				if subtle.ConstantTimeCompare(leafSum[:], pin) == 1 {
-					return nil
-				}
-			}
-
-			// Not an exact leaf pin match; try verifying as a chain against the private CA pool.
-			leaf, err := x509.ParseCertificate(rawCerts[0])
-			if err != nil {
-				return fmt.Errorf("parse UniFi server certificate: %w", err)
-			}
-			intermediates := x509.NewCertPool()
-			for _, raw := range rawCerts[1:] {
-				if ic, err := x509.ParseCertificate(raw); err == nil {
-					intermediates.AddCert(ic)
-				}
-			}
-			opts := x509.VerifyOptions{
-				Roots:         pool,
-				Intermediates: intermediates,
-				DNSName:       targetHost,
-			}
-			if _, err := leaf.Verify(opts); err != nil {
-				return fmt.Errorf("UniFi certificate did not match pinned cert or CA (got %s): %w", formatFingerprint(leafSum[:]), err)
-			}
-			return nil
-		},
+		ServerName: targetHost,
+		// Standard Go pattern: verification is strictly enforced by verifyPeer.
+		InsecureSkipVerify:    true, //nolint:gosec
+		VerifyPeerCertificate: verifyPeer,
 	}, nil
+}
+
+func dialSelfSignedProbe(ctx context.Context, host, port string, timeout time.Duration) (*tls.Conn, error) {
+	dialer := tls.Dialer{
+		NetDialer: &net.Dialer{Timeout: timeout},
+		Config: &tls.Config{
+			MinVersion:         tls.VersionTLS12,
+			ServerName:         host,
+			InsecureSkipVerify: true, //nolint:gosec // diagnose-only probe; sends zero HTTP bytes or credentials.
+		},
+	}
+	conn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(host, port))
+	if err != nil {
+		return nil, fmt.Errorf("TLS probe to %s:%s failed: %w", host, port, err)
+	}
+	tlsConn, ok := conn.(*tls.Conn)
+	if !ok {
+		_ = conn.Close()
+		return nil, errors.New("unexpected non-TLS connection returned by probe dialer")
+	}
+	return tlsConn, nil
 }
 
 // ProbeCertificate performs a diagnostic-only TLS handshake without sending any HTTP request or credentials.
@@ -156,21 +180,13 @@ func ProbeCertificate(ctx context.Context, rawURL string, timeout time.Duration)
 	if timeout <= 0 {
 		timeout = 10 * time.Second
 	}
-	dialer := tls.Dialer{
-		NetDialer: &net.Dialer{Timeout: timeout},
-		Config: &tls.Config{
-			MinVersion:         tls.VersionTLS12,
-			ServerName:         host,
-			InsecureSkipVerify: true, //nolint:gosec // diagnose-only probe; sends zero HTTP bytes or credentials.
-		},
-	}
-	conn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(host, port))
+	conn, err := dialSelfSignedProbe(ctx, host, port, timeout)
 	if err != nil {
-		return nil, fmt.Errorf("TLS probe to %s:%s failed: %w", host, port, err)
+		return nil, err
 	}
 	defer conn.Close()
 
-	state := conn.(*tls.Conn).ConnectionState()
+	state := conn.ConnectionState()
 	if len(state.PeerCertificates) == 0 {
 		return nil, errors.New("console completed handshake but presented no certificate")
 	}

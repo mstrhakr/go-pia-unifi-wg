@@ -232,8 +232,27 @@ func TestAddKeyConnectToAndCAPinning(t *testing.T) {
 		AddKeyDialAddr: srv.Listener.Addr().String(),
 		Timeout:        5 * time.Second,
 	}
-	if _, err := cWrong.AddKey(context.Background(), "tok123", clientKP.PublicKey, WireGuardServer{IP: "198.51.100.77", CN: cn}, 1337); err == nil {
+	err = nil
+	if _, err = cWrong.AddKey(context.Background(), "tok123", clientKP.PublicKey, WireGuardServer{IP: "198.51.100.77", CN: cn}, 1337); err == nil {
 		t.Fatal("expected TLS failure with wrong CA")
+	} else if strings.Contains(err.Error(), "tok123") {
+		t.Fatalf("AddKey error leaked PIA token: %v", err)
+	}
+}
+
+func TestCryptoPerm(t *testing.T) {
+	for _, n := range []int{0, 1, 10} {
+		perm := cryptoPerm(n)
+		if len(perm) != n {
+			t.Fatalf("cryptoPerm(%d) len = %d", n, len(perm))
+		}
+		seen := make([]bool, n)
+		for _, v := range perm {
+			if v < 0 || v >= n || seen[v] {
+				t.Fatalf("cryptoPerm(%d) invalid permutation: %v", n, perm)
+			}
+			seen[v] = true
+		}
 	}
 }
 
