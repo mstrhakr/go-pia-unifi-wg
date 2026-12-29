@@ -1,0 +1,85 @@
+# go-pia-unifi-wg
+
+Lightweight, single-binary **Go** daemon (zero external dependencies, `FROM scratch` Docker image) that provisions **Private Internet Access (PIA)** WireGuard credentials, pushes them to a **UniFi UDM Pro / UniFi OS** WireGuard VPN Client, and monitors the tunnel to self-heal drops and rotate keys before PIA's ~24-hour token expiration.
+
+No Node.js, curl, or shell scripts required.
+
+## Features
+
+- **Pure Go stdlib** — X25519 keygen via `crypto/ecdh`, embedded PIA RSA-4096 CA certificate via `//go:embed`, custom `DialContext` connect-to (`<ip>:1337` with TLS `ServerName: <cn>`), zero third-party Go modules.
+- **Strict UniFi TLS pinning** — pin the UDM Pro's self-signed leaf certificate by SHA-256 fingerprint (`UNIFI_CERT_SHA256`) or PEM file (`UNIFI_CA_CERT_PATH`, supporting both leaf certs and private CAs). Never disables verification globally.
+- **Safe row patching** — supports both `file` (uploaded `.conf`) and `manual` UniFi WireGuard client modes, preserves unrelated routing/policy fields, refuses to overwrite masked secrets (e.g. PSK), and verifies echoed fields after `PUT`.
+- **Two-ticker watchdog** — polls `/v2/api/site/{site}/vpn/connections` on a health interval (triggering self-heal rotation after consecutive failures, plus optional `rx_bytes` staleness checks when firmware provides counters) and proactively rotates keys before the 24h expiration.
+- **Built-in diagnostics & dry run** — `-diagnose` probes your console certificate, validates your local API key, and prints redacted `networkconf` and `vpn/connections` fields. `-once -dry-run` tests PIA provisioning and prints redacted diffs without modifying UniFi.
+- **Minimal embedded dashboard** — lightweight server-rendered HTML + self-hosted `htmx` status page with `/healthz` JSON and a CSRF-protected **Rotate Now** button.
+
+## Quick Start (Unraid / Docker Compose)
+
+Keep the container on your **normal LAN network** so a VPN kill-switch never isolates it from the UDM Pro or PIA API.
+
+### 1. Create a local UniFi API key
+In UniFi OS, go to **Settings → Control Plane → Integrations** and create a local API key. (A Site Manager key from `unifi.ui.com` will return `401 Unauthorized`.)
+
+### 2. Inspect your UDM Pro certificate & VPN client
+```bash
+cp .env.example .env
+# Edit .env with UNIFI_URL and UNIFI_API_KEY, then run:
+docker build -t go-pia-unifi-wg:local .
+docker run --rm --env-file .env go-pia-unifi-wg:local -diagnose
+```
+Copy the printed `UNIFI_CERT_SHA256` into `.env` and re-run `-diagnose` to verify your API key and inspect your WireGuard VPN Client row (`file` or `manual` mode) and `vpn/connections` fields.
+
+### 3. Dry-run a rotation
+```bash
+docker run --rm --env-file .env go-pia-unifi-wg:local -once -dry-run
+```
+
+### 4. Start the daemon
+```bash
+docker compose up -d
+```
+The status dashboard listens on `http://127.0.0.1:8080` (configurable via `APP_PORT`).
+
+## CLI Flags
+
+| Flag | Description |
+| --- | --- |
+| `-diagnose` | Probe TLS cert, verify `X-API-KEY`, list redacted WireGuard clients and `vpn/connections` fields. |
+| `-once` | Run a single provisioning + update cycle and exit. |
+| `-dry-run` | With `-once`, register with PIA and print redacted UniFi changes without writing. |
+| `-healthcheck` | Query local `/healthz` endpoint (used by Docker `HEALTHCHECK`). |
+| `-version` | Print build version, commit, and date. |
+
+## Environment Variables
+
+Secrets also support Docker-secret `*_FILE` variants: `PIA_USERNAME_FILE`, `PIA_PASSWORD_FILE`, `UNIFI_API_KEY_FILE`.
+
+| Variable | Required | Default | Description |
+| --- | --- | --- | --- |
+| `PIA_USERNAME` | Yes | — | PIA username (starts with `p`). |
+| `PIA_PASSWORD` | Yes | — | PIA password. |
+| `PIA_REGION` | Yes | — | Comma-separated PIA region IDs (e.g. `us_east,us_new_york`). |
+| `PIA_DNS` | No | `10.0.0.243` | Override IPv4 DNS list. Unset preserves existing DNS in `file`-mode rows. |
+| `UNIFI_URL` | Yes | — | Console HTTPS origin (e.g. `https://192.168.1.1`). |
+| `UNIFI_API_KEY` | Yes | — | Local UniFi API key (`X-API-KEY`). |
+| `UNIFI_SITE` | No | `default` | UniFi site identifier. |
+| `UNIFI_VPN_CLIENT` | Yes | — | Target WireGuard VPN client exact `name` or `_id`. |
+| `UNIFI_CERT_SHA256` | Recommended | — | Pinned leaf certificate SHA-256 fingerprint. |
+| `UNIFI_CA_CERT_PATH` | Optional | — | Path to PEM file containing pinned leaf cert or private CA. |
+| `UNIFI_SELF_HOSTED` | No | `false` | Set `true` for standalone self-hosted Network controllers (omits `/proxy/network`). |
+| `HEALTH_INTERVAL` | No | `2m` | Tunnel status poll interval (min `15s`). |
+| `FAILURE_THRESHOLD` | No | `3` | Consecutive unhealthy checks before self-heal rotation. |
+| `REFRESH_INTERVAL` | No | `18h` | Proactive rotation interval before PIA's ~24h expiry (min `1h`). |
+| `ROTATION_COOLDOWN` | No | `5m` | Minimum wait between rotation attempts (min `10s`). |
+| `STALE_RX_THRESHOLD` | No | `0s` | Optional zombie check when `rx_bytes` is exposed by firmware (`0s` disables, min `1m`). |
+| `SYNC_ON_STARTUP` | No | `false` | Trigger a rotation immediately on startup. |
+| `HTTP_TIMEOUT` | No | `20s` | HTTP request timeout (min `5s`). |
+| `APP_ADDR` | No | `:8080` | Bind address for status UI and `/healthz`. |
+| `APP_LOG_LEVEL` | No | `info` | JSON log level (`debug`, `info`, `warn`, `error`). |
+
+## Development
+
+```bash
+make check         # gofmt, go vet, race tests, go build
+make docker-build  # build minimal scratch image
+```

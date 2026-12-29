@@ -1,0 +1,85 @@
+{{define "status"}}
+<section class="card" aria-label="Tunnel status">
+  <div class="status-row">
+    <div>
+      <span class="label">Tunnel</span>
+      <strong>{{if .TargetClient}}{{.TargetClient}}{{else}}Unresolved{{end}}</strong>
+      {{if .TargetMode}}<span class="muted">({{.TargetMode}})</span>{{end}}
+    </div>
+    <span class="badge badge-{{.StatusClass}}">{{.TunnelStatus}}</span>
+  </div>
+
+  {{if .TunnelNotes}}
+  <p class="notes">Notes: {{.NotesText}}</p>
+  {{end}}
+
+  <dl class="metrics">
+    <div>
+      <dt>Regions</dt>
+      <dd>{{.RegionsText}}</dd>
+    </div>
+    <div>
+      <dt>Current Server</dt>
+      <dd>{{if .CurrentServerCN}}{{.CurrentServerCN}}{{else}}—{{end}}</dd>
+    </div>
+    <div>
+      <dt>Endpoint</dt>
+      <dd>{{if .CurrentEndpoint}}{{.CurrentEndpoint}}{{else}}—{{end}}</dd>
+    </div>
+    <div>
+      <dt>Tunnel IP</dt>
+      <dd>{{if .CurrentPeerIP}}{{.CurrentPeerIP}}/32{{else}}—{{end}}</dd>
+    </div>
+    <div>
+      <dt>Consecutive Failures</dt>
+      <dd>{{.ConsecutiveFailures}} / {{.FailureThreshold}}</dd>
+    </div>
+    <div>
+      <dt>Last Poll</dt>
+      <dd>{{.LastPollText}}</dd>
+    </div>
+    <div>
+      <dt>Last Rotation</dt>
+      <dd>{{.LastRotationText}}</dd>
+    </div>
+    <div>
+      <dt>Next Refresh</dt>
+      <dd>{{.NextRefreshText}}</dd>
+    </div>
+    {{if .HasCounters}}
+    <div>
+      <dt>Counters (RX / TX)</dt>
+      <dd>{{.CountersText}}</dd>
+    </div>
+    {{end}}
+  </dl>
+
+  {{if .LastPollError}}
+  <p class="alert">Last poll error: {{.LastPollError}}</p>
+  {{end}}
+  {{if .LastRotationError}}
+  <p class="alert">Last rotation error: {{.LastRotationError}}</p>
+  {{end}}
+
+  <form method="post" action="/actions/rotate" hx-post="/actions/rotate" hx-target="#status-panel" hx-swap="innerHTML" hx-disabled-elt="find button">
+    <button type="submit"{{if .Rotating}} disabled{{end}}>{{if .Rotating}}Rotating…{{else}}Rotate Now{{end}}</button>
+  </form>
+</section>
+
+<section class="card" aria-label="Recent events">
+  <h2>Recent Events</h2>
+  {{if .Events}}
+  <ul class="events">
+    {{range .Events}}
+    <li class="event-{{.Level}}">
+      <time>{{.TimeText}}</time>
+      <span class="event-level">{{.Level}}</span>
+      <span>{{.Message}}</span>
+    </li>
+    {{end}}
+  </ul>
+  {{else}}
+  <p class="muted">No events recorded yet.</p>
+  {{end}}
+</section>
+{{end}}

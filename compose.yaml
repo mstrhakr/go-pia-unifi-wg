@@ -1,0 +1,39 @@
+services:
+  pia-unifi-wg:
+    build: .
+    image: go-pia-unifi-wg:local
+    container_name: pia-unifi-wg
+    # Keep on the normal LAN network so the watchdog is never isolated by a VPN kill-switch.
+    ports:
+      - "127.0.0.1:${APP_PORT:-8080}:8080"
+    environment:
+      APP_ADDR: ":8080"
+      APP_LOG_LEVEL: "${APP_LOG_LEVEL:-info}"
+      PIA_USERNAME: "${PIA_USERNAME}"
+      PIA_PASSWORD: "${PIA_PASSWORD}"
+      PIA_REGION: "${PIA_REGION}"
+      PIA_DNS: "${PIA_DNS:-}"
+      UNIFI_URL: "${UNIFI_URL}"
+      UNIFI_API_KEY: "${UNIFI_API_KEY}"
+      UNIFI_SITE: "${UNIFI_SITE:-default}"
+      UNIFI_VPN_CLIENT: "${UNIFI_VPN_CLIENT}"
+      UNIFI_CERT_SHA256: "${UNIFI_CERT_SHA256:-}"
+      UNIFI_CA_CERT_PATH: "${UNIFI_CA_CERT_PATH:-}"
+      UNIFI_SELF_HOSTED: "${UNIFI_SELF_HOSTED:-false}"
+      HEALTH_INTERVAL: "${HEALTH_INTERVAL:-2m}"
+      FAILURE_THRESHOLD: "${FAILURE_THRESHOLD:-3}"
+      REFRESH_INTERVAL: "${REFRESH_INTERVAL:-18h}"
+      ROTATION_COOLDOWN: "${ROTATION_COOLDOWN:-5m}"
+      STALE_RX_THRESHOLD: "${STALE_RX_THRESHOLD:-0s}"
+      SYNC_ON_STARTUP: "${SYNC_ON_STARTUP:-false}"
+      HTTP_TIMEOUT: "${HTTP_TIMEOUT:-20s}"
+    volumes:
+      # Optional: mount a pinned UDM Pro PEM certificate or private CA.
+      - ./certs:/certs:ro
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+    stop_grace_period: 15s
