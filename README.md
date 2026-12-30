@@ -59,12 +59,25 @@ The status dashboard listens on `http://127.0.0.1:8080` (configurable via `APP_P
 | `-healthcheck` | Query local `/healthz` endpoint (used by Docker `HEALTHCHECK`). |
 | `-version` | Print build version, commit, and date. |
 
+## Guided Web Setup Wizard
+
+If you start the container with no PIA/UniFi environment variables set, it automatically opens a 3-step **Setup Wizard** on `http://127.0.0.1:8080`:
+
+1. **UniFi & TLS:** Probe your console's TLS certificate, verify its SHA-256 fingerprint, and test your local `X-API-KEY`.
+2. **PIA & Regions:** Verify your PIA credentials and pick one or more WireGuard regions from the live server list.
+3. **Client & Save/Export:** Choose a discovered WireGuard client (or enter its name/`_id`), optionally configure webhook notifications, and either:
+   - **Save & Start Watchdog** (when a writable `/config` volume is mounted) — writes `config.json` with mode `0600` and transitions straight into active watchdog mode without restarting, or
+   - **Generate `.env` / Compose Export** (when running `read_only: true` with no volume mount) — copies all non-secret values with placeholders for secrets so credentials are never echoed in HTML or logs.
+
+Once configured, the wizard automatically locks itself and all `/setup/*` endpoints return `404 Not Found`. Explicit environment variables (including `*_FILE` secrets) always override values loaded from `CONFIG_FILE`.
+
 ## Environment Variables
 
 Secrets also support Docker-secret `*_FILE` variants: `PIA_USERNAME_FILE`, `PIA_PASSWORD_FILE`, `UNIFI_API_KEY_FILE`.
 
 | Variable | Required | Default | Description |
 | --- | --- | --- | --- |
+| `CONFIG_FILE` | No | `/config/config.json` | Optional JSON config file written by the Setup Wizard and loaded behind explicit env vars. |
 | `PIA_USERNAME` | Yes | — | PIA username (starts with `p`). |
 | `PIA_PASSWORD` | Yes | — | PIA password. |
 | `PIA_REGION` | Yes | — | Comma-separated PIA region IDs (e.g. `us_east,us_new_york`). |

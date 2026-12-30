@@ -46,12 +46,28 @@ type statusView struct {
 	Events           []eventView
 }
 
+type pageView struct {
+	SetupMode bool
+	Setup     setupView
+	Status    statusView
+}
+
 // Handler builds the HTTP handler for the status dashboard, rotation action, and /healthz endpoint.
 func Handler(state StateProvider, rotate RotateFunc) http.Handler {
+	return HandlerWithSetup(state, rotate, nil)
+}
+
+// HandlerWithSetup builds the HTTP handler with optional guided Setup Wizard routes active only while unconfigured.
+func HandlerWithSetup(state StateProvider, rotate RotateFunc, setup *SetupBackend) http.Handler {
 	pages := template.Must(template.ParseFS(content, "templates/*.html", "templates/partials/*.html"))
 	assets, err := fs.Sub(content, "static")
 	if err != nil {
 		panic(err)
+	}
+	session := newSetupSession()
+
+	isSetupActive := func() bool {
+		return setup != nil && (setup.IsConfigured == nil || !setup.IsConfigured())
 	}
 
 	renderTemplate := func(w http.ResponseWriter, name string, snap watchdog.Snapshot) {
@@ -69,7 +85,31 @@ func Handler(state StateProvider, rotate RotateFunc) http.Handler {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
-		renderTemplate(w, "page", state())
+		if isSetupActive() {
+			session.mu.Lock()
+			sv := session.viewLocked(setup)
+			session.mu.Unlock()
+			var buf bytes.Buffer
+			if err := pages.ExecuteTemplate(&buf, "page", pageView{SetupMode: true, Setup: sv}); err != nil {
+				http.Error(w, "Unable to render setup wizard", http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-store")
+			_, _ = buf.WriteTo(w)
+			return
+		}
+		snap := state()
+		view := buildView(snap)
+		view.DisableRotate = rotate == nil
+		var buf bytes.Buffer
+		if err := pages.ExecuteTemplate(&buf, "page", pageView{SetupMode: false, Status: view}); err != nil {
+			http.Error(w, "Unable to render page", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		_, _ = buf.WriteTo(w)
 	})
 	mux.HandleFunc("GET /partials/status", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Vary", "HX-Request")
@@ -94,6 +134,8 @@ func Handler(state StateProvider, rotate RotateFunc) http.Handler {
 		}
 		http.Redirect(w, r, "/", http.StatusSeeOther)
 	})
+
+	registerSetupRoutes(mux, pages, setup, session)
 
 	static := http.StripPrefix("/static/", http.FileServerFS(assets))
 	mux.Handle("GET /static/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

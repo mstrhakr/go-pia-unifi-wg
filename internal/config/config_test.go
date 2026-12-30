@@ -1,8 +1,8 @@
 package config
 
 import (
-	"errors"
 	"log/slog"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -16,7 +16,7 @@ func mapFiles(m map[string]string) func(string) ([]byte, error) {
 	return func(path string) ([]byte, error) {
 		v, ok := m[path]
 		if !ok {
-			return nil, errors.New("file not found")
+			return nil, os.ErrNotExist
 		}
 		return []byte(v), nil
 	}

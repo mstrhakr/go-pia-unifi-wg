@@ -63,7 +63,9 @@ type Config struct {
 	NotifyFormat        string
 	NotifyCooldown      time.Duration
 	HTTPTimeout         time.Duration
+	ConfigFile          string
 	DemoMode            bool
+	DemoSetup           bool
 	Missing             []string
 }
 
@@ -114,13 +116,55 @@ func LoadDaemonFrom(getenv func(string) string, readFile func(string) ([]byte, e
 		return cfg, nil
 	}
 
-	cfg, err := LoadFrom(ModeDaemon, getenv, readFile)
+	configPath := strings.TrimSpace(getenv("CONFIG_FILE"))
+	if configPath == "" {
+		configPath = DefaultConfigPath
+	}
+
+	demoSetup, err := parseBoolEnv(getenv, "DEMO_SETUP", false)
+	if err != nil {
+		return Config{}, err
+	}
+	if demoSetup {
+		standby, sErr := loadServer(getenv)
+		if sErr != nil {
+			return Config{}, sErr
+		}
+		standby.DemoSetup = true
+		standby.ConfigFile = configPath
+		standby.Missing = []string{
+			"PIA_USERNAME", "PIA_PASSWORD", "PIA_REGION",
+			"UNIFI_URL", "UNIFI_API_KEY", "UNIFI_VPN_CLIENT",
+		}
+		standby.FailureThreshold = DefaultFailureThreshold
+		standby.HealthInterval = 30 * time.Second
+		standby.RefreshInterval = DefaultRefreshInterval
+		standby.RotationCooldown = DefaultRotationCooldown
+		standby.RotateVerifyTimeout = 0
+		standby.NotifyFormat = DefaultNotifyFormat
+		standby.NotifyCooldown = DefaultNotifyCooldown
+		standby.HTTPTimeout = DefaultHTTPTimeout
+		return standby, nil
+	}
+
+	saved, hasSaved, err := LoadSavedConfig(configPath, readFile)
+	if err != nil {
+		return Config{}, err
+	}
+	effectiveGetenv := getenv
+	if hasSaved {
+		effectiveGetenv = envWithSavedFallback(getenv, saved)
+	}
+
+	cfg, err := LoadFrom(ModeDaemon, effectiveGetenv, readFile)
 	if err == nil {
+		cfg.ConfigFile = configPath
 		return cfg, nil
 	}
 
 	// Only enter unconfigured standby when zero VPN/UniFi identifiers or secrets were provided.
-	if getenv("UNIFI_URL") == "" &&
+	if !hasSaved &&
+		getenv("UNIFI_URL") == "" &&
 		getenv("UNIFI_API_KEY") == "" &&
 		getenv("UNIFI_API_KEY_FILE") == "" &&
 		getenv("UNIFI_VPN_CLIENT") == "" &&
@@ -133,6 +177,7 @@ func LoadDaemonFrom(getenv func(string) string, readFile func(string) ([]byte, e
 		if sErr != nil {
 			return Config{}, sErr
 		}
+		standby.ConfigFile = configPath
 		standby.Missing = []string{
 			"PIA_USERNAME", "PIA_PASSWORD", "PIA_REGION",
 			"UNIFI_URL", "UNIFI_API_KEY", "UNIFI_VPN_CLIENT",
@@ -377,6 +422,25 @@ func splitList(raw string) []string {
 		}
 	}
 	return out
+}
+
+func ValidateDNSList(raw string) (string, error) {
+	return validateDNSList(raw)
+}
+
+func ValidateUniFiURL(raw string) (string, error) {
+	return validateUniFiURL(raw)
+}
+
+func ValidateSite(raw string) error {
+	if !sitePattern.MatchString(raw) {
+		return fmt.Errorf("must match %s", sitePattern.String())
+	}
+	return nil
+}
+
+func NormalizeFingerprint(raw string) (string, error) {
+	return normalizeFingerprint(raw)
 }
 
 func validateDNSList(raw string) (string, error) {

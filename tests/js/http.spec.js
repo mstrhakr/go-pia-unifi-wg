@@ -78,3 +78,14 @@ test('rotate action rejects cross-origin requests and allows same-origin request
   expect(allowed.status()).toBe(200);
   expect(await allowed.text()).toContain('privacy.network');
 });
+
+test('setup wizard endpoints are locked when daemon is configured', async ({ request, baseURL }) => {
+  const response = await request.post('/setup/unifi/probe', {
+    headers: {
+      Origin: baseURL,
+      'Sec-Fetch-Site': 'same-origin',
+    },
+    form: { unifi_url: 'https://192.168.1.1' },
+  });
+  expect(response.status()).toBe(404);
+});

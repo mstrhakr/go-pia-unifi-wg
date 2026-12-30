@@ -48,8 +48,9 @@ func (c *demoPIAClient) Provision(ctx context.Context, username, password string
 }
 
 type demoUniFiClient struct {
-	mu  sync.Mutex
-	row map[string]any
+	mu   sync.Mutex
+	name string
+	row  map[string]any
 }
 
 func (c *demoUniFiClient) ListNetworks(ctx context.Context) ([]map[string]any, error) {
@@ -68,9 +69,13 @@ func (c *demoUniFiClient) UpdateNetwork(ctx context.Context, id string, entry ma
 func (c *demoUniFiClient) VPNConnections(ctx context.Context) ([]unifi.VPNConnection, error) {
 	rx := int64(14 * 1024 * 1024)
 	tx := int64(3 * 1024 * 1024)
+	name := c.name
+	if name == "" {
+		name = "PIA WireGuard (Demo)"
+	}
 	return []unifi.VPNConnection{{
 		NetworkID: "demo0001",
-		Name:      "PIA WireGuard (Demo)",
+		Name:      name,
 		Type:      "WIREGUARD_CLIENT",
 		Status:    "CONNECTED",
 		RxBytes:   &rx,
@@ -79,6 +84,13 @@ func (c *demoUniFiClient) VPNConnections(ctx context.Context) ([]unifi.VPNConnec
 }
 
 func newDemoBackends() (*demoPIAClient, *demoUniFiClient) {
+	return newDemoBackendsFor("PIA WireGuard (Demo)")
+}
+
+func newDemoBackendsFor(clientName string) (*demoPIAClient, *demoUniFiClient) {
+	if clientName == "" {
+		clientName = "PIA WireGuard (Demo)"
+	}
 	keys, _ := pia.GenerateKeyPair()
 	srvKeys, _ := pia.GenerateKeyPair()
 	peer := pia.AddKeyResult{
@@ -88,9 +100,10 @@ func newDemoBackends() (*demoPIAClient, *demoUniFiClient) {
 		ServerPort: 1337,
 	}
 	return &demoPIAClient{}, &demoUniFiClient{
+		name: clientName,
 		row: map[string]any{
 			"_id":                                 "demo0001",
-			"name":                                "PIA WireGuard (Demo)",
+			"name":                                clientName,
 			"purpose":                             "vpn-client",
 			"vpn_type":                            "wireguard-client",
 			"wireguard_client_mode":               "file",
