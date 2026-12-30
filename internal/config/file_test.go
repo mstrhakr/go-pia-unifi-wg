@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -43,8 +44,10 @@ func TestSaveAndLoadConfigAtomicMode0600(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat saved config: %v", err)
 	}
-	if mode := info.Mode().Perm(); mode != 0o600 {
-		t.Fatalf("config file mode = %o, want 0600", mode)
+	if runtime.GOOS != "windows" {
+		if mode := info.Mode().Perm(); mode != 0o600 {
+			t.Fatalf("config file mode = %o, want 0600", mode)
+		}
 	}
 
 	env := map[string]string{"CONFIG_FILE": path}
