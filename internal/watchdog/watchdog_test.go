@@ -260,3 +260,72 @@ func TestConcurrentRotateRejected(t *testing.T) {
 		t.Fatalf("first rotation failed: %v", err)
 	}
 }
+
+func TestStartupHydratesSnapshotWithoutRotation(t *testing.T) {
+	// File-mode hydration with # Server: comment.
+	keys, _ := pia.GenerateKeyPair()
+	srvKeys, _ := pia.GenerateKeyPair()
+	initialPeer := pia.AddKeyResult{PeerIP: "10.0.0.9", ServerKey: srvKeys.PublicKey, ServerIP: "198.51.100.7", ServerPort: 1337}
+	fp := &fakePIA{}
+	fu := &fakeUniFi{
+		row: map[string]any{
+			"_id":                                 "wg-file",
+			"name":                                "PIA",
+			"purpose":                             "vpn-client",
+			"vpn_type":                            "wireguard-client",
+			"wireguard_client_mode":               "file",
+			"wireguard_client_configuration_file": pia.BuildConfigWithServer(keys, initialPeer, "10.0.0.243", "CA Toronto", "ca-toronto402.privacy.network"),
+			"ip_subnet":                           "10.0.0.9/32",
+			"enabled":                             true,
+		},
+		conns: []unifi.VPNConnection{{NetworkID: "wg-file", Status: "CONNECTED"}},
+	}
+	d := New(testConfig(), fp, fu, quietLogger())
+	d.CheckHealth(context.Background())
+
+	if fp.calls != 0 {
+		t.Fatalf("expected no rotation during startup hydration, got %d", fp.calls)
+	}
+	snap := d.Snapshot()
+	if snap.CurrentServerCN != "ca-toronto402.privacy.network" || snap.CurrentEndpoint != "198.51.100.7:1337" || snap.CurrentPeerIP != "10.0.0.9" || snap.CurrentRegion != "CA Toronto" {
+		t.Fatalf("unexpected hydrated file snapshot: %+v", snap)
+	}
+
+	// Subsequent rotation replaces hydrated values with newly provisioned server info.
+	if err := d.TriggerRotate(context.Background(), "manual"); err != nil {
+		t.Fatalf("TriggerRotate() error = %v", err)
+	}
+	after := d.Snapshot()
+	if after.CurrentServerCN != "us-east401.privacy.network" || after.CurrentEndpoint != "198.51.100.10:1337" || after.CurrentPeerIP != "10.10.10.2" {
+		t.Fatalf("expected rotation to overwrite hydrated values: %+v", after)
+	}
+
+	// Manual-mode hydration.
+	fpManual := &fakePIA{}
+	fuManual := &fakeUniFi{
+		row: map[string]any{
+			"_id":                              "wg-manual",
+			"name":                             "PIA",
+			"purpose":                          "vpn-client",
+			"vpn_type":                         "wireguard-client",
+			"wireguard_client_mode":            "manual",
+			"x_wireguard_private_key":          keys.PrivateKey,
+			"wireguard_client_peer_public_key": srvKeys.PublicKey,
+			"wireguard_client_peer_ip":         "203.0.113.12",
+			"wireguard_client_peer_port":       1337,
+			"ip_subnet":                        "10.12.34.56/32",
+			"enabled":                          true,
+		},
+		conns: []unifi.VPNConnection{{NetworkID: "wg-manual", Status: "CONNECTED"}},
+	}
+	dm := New(testConfig(), fpManual, fuManual, quietLogger())
+	dm.CheckHealth(context.Background())
+
+	if fpManual.calls != 0 {
+		t.Fatalf("expected no rotation during manual hydration, got %d", fpManual.calls)
+	}
+	mSnap := dm.Snapshot()
+	if mSnap.CurrentEndpoint != "203.0.113.12:1337" || mSnap.CurrentPeerIP != "10.12.34.56" {
+		t.Fatalf("unexpected hydrated manual snapshot: %+v", mSnap)
+	}
+}

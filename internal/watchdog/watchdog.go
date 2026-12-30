@@ -319,6 +319,18 @@ func (d *Daemon) ensureTargetResolved(ctx context.Context) error {
 	d.snap.TargetID = assessment.ID
 	d.snap.TargetClient = assessment.Name
 	d.snap.TargetMode = assessment.Mode
+	if d.snap.CurrentServerCN == "" && assessment.CurrentServerCN != "" {
+		d.snap.CurrentServerCN = assessment.CurrentServerCN
+	}
+	if d.snap.CurrentEndpoint == "" && assessment.CurrentEndpoint != "" {
+		d.snap.CurrentEndpoint = assessment.CurrentEndpoint
+	}
+	if d.snap.CurrentPeerIP == "" && assessment.CurrentPeerIP != "" {
+		d.snap.CurrentPeerIP = assessment.CurrentPeerIP
+	}
+	if d.snap.CurrentRegion == "" && assessment.CurrentRegion != "" {
+		d.snap.CurrentRegion = assessment.CurrentRegion
+	}
 	d.mu.Unlock()
 	return nil
 }
@@ -396,7 +408,7 @@ func (d *Daemon) performRotate(ctx context.Context, reason string, dryRun bool, 
 		return fmt.Errorf("provision PIA WireGuard: %w", err)
 	}
 
-	conf := pia.BuildConfig(prov.Keys, prov.Peer, dns, prov.Region.Name)
+	conf := pia.BuildConfigWithServer(prov.Keys, prov.Peer, dns, prov.Region.Name, prov.Server.CN)
 	next, changes, err := unifi.PatchRow(entry, prov.Keys, prov.Peer, conf, prov.Region.ID)
 	if err != nil {
 		return fmt.Errorf("patch UniFi row: %w", err)

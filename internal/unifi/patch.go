@@ -7,7 +7,10 @@ import (
 	"fmt"
 	"net"
 	"sort"
+	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/mstrhakr/go-pia-unifi-wg/internal/pia"
 )
@@ -34,11 +37,23 @@ var echoCheckFields = []string{
 
 // RowAssessment summarizes how a UniFi WireGuard client row is structured and whether it is safe to update.
 type RowAssessment struct {
-	ID          string
-	Name        string
-	Mode        string // "file" or "manual"
-	Enabled     bool
-	ExistingDNS string
+	ID              string
+	Name            string
+	Mode            string // "file" or "manual"
+	Enabled         bool
+	ExistingDNS     string
+	CurrentServerCN string
+	CurrentEndpoint string
+	CurrentPeerIP   string
+	CurrentRegion   string
+}
+
+type fileModeMeta struct {
+	dns      string
+	serverCN string
+	endpoint string
+	peerIP   string
+	region   string
 }
 
 // FindWireGuardClient locates a WireGuard VPN client row by exact _id or name.
@@ -85,11 +100,15 @@ func AssessRow(row map[string]any) (RowAssessment, error) {
 
 	if rowString(row, "wireguard_client_mode") == "file" {
 		assessment.Mode = "file"
-		existingDNS, err := assessFileModeRow(row)
+		meta, err := assessFileModeRow(row)
 		if err != nil {
 			return RowAssessment{}, err
 		}
-		assessment.ExistingDNS = existingDNS
+		assessment.ExistingDNS = meta.dns
+		assessment.CurrentServerCN = meta.serverCN
+		assessment.CurrentEndpoint = meta.endpoint
+		assessment.CurrentPeerIP = meta.peerIP
+		assessment.CurrentRegion = meta.region
 		return assessment, nil
 	}
 
@@ -119,41 +138,57 @@ func AssessRow(row map[string]any) (RowAssessment, error) {
 		}
 	}
 
+	host := strings.TrimSpace(rowString(row, "wireguard_client_peer_ip"))
+	if port, ok := rowPort(row, "wireguard_client_peer_port"); ok && (pia.IsIPv4(host) || pia.IsHostname(host)) {
+		assessment.CurrentEndpoint = net.JoinHostPort(host, strconv.Itoa(port))
+	}
+	assessment.CurrentPeerIP = cleanPeerIP(rowString(row, "ip_subnet"))
+
 	return assessment, nil
 }
 
-func assessFileModeRow(row map[string]any) (string, error) {
+func assessFileModeRow(row map[string]any) (fileModeMeta, error) {
 	conf := rowString(row, "wireguard_client_configuration_file")
 	if strings.TrimSpace(conf) == "" {
-		return "", errors.New("file-mode VPN client row has no wireguard_client_configuration_file")
+		return fileModeMeta{}, errors.New("file-mode VPN client row has no wireguard_client_configuration_file")
 	}
 	parsed := pia.ParseConfig(conf)
 	if parsed.Interface == nil {
-		return "", errors.New("file-mode VPN client configuration has no [Interface] section")
+		return fileModeMeta{}, errors.New("file-mode VPN client configuration has no [Interface] section")
 	}
 	privKey := parsed.Interface["privatekey"]
 	if looksRedacted(privKey) {
-		return "", errors.New("file-mode VPN client PrivateKey was returned masked; refusing to overwrite")
+		return fileModeMeta{}, errors.New("file-mode VPN client PrivateKey was returned masked; refusing to overwrite")
 	}
 	if !pia.IsBase64Key(privKey) {
-		return "", errors.New("file-mode VPN client PrivateKey is not a valid WireGuard key")
+		return fileModeMeta{}, errors.New("file-mode VPN client PrivateKey is not a valid WireGuard key")
 	}
 	if len(parsed.Peers) != 1 {
-		return "", fmt.Errorf("file-mode VPN client has %d [Peer] sections; expected exactly 1", len(parsed.Peers))
+		return fileModeMeta{}, fmt.Errorf("file-mode VPN client has %d [Peer] sections; expected exactly 1", len(parsed.Peers))
 	}
 	if _, hasPSK := parsed.Peers[0]["presharedkey"]; hasPSK {
-		return "", errors.New("file-mode VPN client uses PresharedKey, which refresh does not carry over")
+		return fileModeMeta{}, errors.New("file-mode VPN client uses PresharedKey, which refresh does not carry over")
 	}
 	if len(parsed.UnknownSections) > 0 {
-		return "", fmt.Errorf("file-mode VPN client has unknown sections (%s)", strings.Join(parsed.UnknownSections, ", "))
+		return fileModeMeta{}, fmt.Errorf("file-mode VPN client has unknown sections (%s)", strings.Join(parsed.UnknownSections, ", "))
 	}
 
+	region, serverCN := parseConfigHeaderComments(conf)
+	meta := fileModeMeta{
+		region:   region,
+		serverCN: serverCN,
+		endpoint: cleanEndpoint(parsed.Peers[0]["endpoint"]),
+		peerIP:   cleanPeerIP(parsed.Interface["address"]),
+	}
+	if meta.peerIP == "" {
+		meta.peerIP = cleanPeerIP(rowString(row, "ip_subnet"))
+	}
 	if rawDNS := strings.TrimSpace(parsed.Interface["dns"]); rawDNS != "" {
 		if valid, ok := cleanIPv4List(rawDNS); ok {
-			return valid, nil
+			meta.dns = valid
 		}
 	}
-	return "", nil
+	return meta, nil
 }
 
 // PatchRow deep-clones entry and updates only the fields affected by a PIA WireGuard rotation.
@@ -334,4 +369,112 @@ func cloneMap(src map[string]any) (map[string]any, error) {
 func rowString(row map[string]any, key string) string {
 	s, _ := row[key].(string)
 	return s
+}
+
+func parseConfigHeaderComments(conf string) (region, serverCN string) {
+	const (
+		regionPrefix = "# Private Internet Access - "
+		serverPrefix = "# Server:"
+	)
+	for _, rawLine := range strings.Split(conf, "\n") {
+		line := strings.TrimSpace(strings.TrimRight(rawLine, "\r"))
+		if line == "" {
+			continue
+		}
+		if strings.HasPrefix(line, "[") {
+			break
+		}
+		if !strings.HasPrefix(line, "#") {
+			continue
+		}
+		if region == "" && strings.HasPrefix(line, regionPrefix) {
+			candidate := strings.TrimSpace(strings.TrimPrefix(line, regionPrefix))
+			if candidate != "" && !hasControlRune(candidate) && utf8.RuneCountInString(candidate) <= 80 {
+				region = candidate
+			}
+			continue
+		}
+		if serverCN == "" && strings.HasPrefix(line, serverPrefix) {
+			candidate := strings.TrimSpace(strings.TrimPrefix(line, serverPrefix))
+			if pia.IsHostname(candidate) {
+				serverCN = candidate
+			}
+		}
+	}
+	return region, serverCN
+}
+
+func hasControlRune(s string) bool {
+	for _, r := range s {
+		if unicode.IsControl(r) {
+			return true
+		}
+	}
+	return false
+}
+
+func cleanEndpoint(raw string) string {
+	host, portStr, err := net.SplitHostPort(strings.TrimSpace(raw))
+	if err != nil {
+		return ""
+	}
+	if !pia.IsIPv4(host) && !pia.IsHostname(host) {
+		return ""
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || !pia.IsValidPort(port) {
+		return ""
+	}
+	return net.JoinHostPort(host, strconv.Itoa(port))
+}
+
+func cleanPeerIP(raw string) string {
+	first := strings.TrimSpace(strings.Split(raw, ",")[0])
+	if first == "" {
+		return ""
+	}
+	if idx := strings.IndexByte(first, '/'); idx >= 0 {
+		first = strings.TrimSpace(first[:idx])
+	}
+	if pia.IsIPv4(first) {
+		return first
+	}
+	return ""
+}
+
+func rowPort(row map[string]any, key string) (int, bool) {
+	v, ok := row[key]
+	if !ok || v == nil {
+		return 0, false
+	}
+	var port int
+	switch n := v.(type) {
+	case json.Number:
+		i, err := n.Int64()
+		if err != nil {
+			return 0, false
+		}
+		port = int(i)
+	case int:
+		port = n
+	case int64:
+		port = int(n)
+	case float64:
+		if n != float64(int(n)) {
+			return 0, false
+		}
+		port = int(n)
+	case string:
+		i, err := strconv.Atoi(strings.TrimSpace(n))
+		if err != nil {
+			return 0, false
+		}
+		port = i
+	default:
+		return 0, false
+	}
+	if !pia.IsValidPort(port) {
+		return 0, false
+	}
+	return port, true
 }

@@ -73,6 +73,20 @@ func TestDashboardAndHealthz(t *testing.T) {
 	if payload["status"] != "ok" || payload["tunnel_status"] != "CONNECTED" {
 		t.Fatalf("unexpected healthz payload: %#v", payload)
 	}
+
+	// Region fallback when server CN is absent.
+	regionHandler := Handler(func() watchdog.Snapshot {
+		s := sampleSnapshot()
+		s.CurrentServerCN = ""
+		s.CurrentRegion = "CA Toronto"
+		return s
+	}, nil)
+	rReq := httptest.NewRequest(http.MethodGet, "/partials/status", nil)
+	rRec := httptest.NewRecorder()
+	regionHandler.ServeHTTP(rRec, rReq)
+	if rRec.Code != http.StatusOK || !strings.Contains(rRec.Body.String(), `<dd id="current-server">CA Toronto</dd>`) {
+		t.Fatalf("expected region fallback in #current-server: %s", rRec.Body.String())
+	}
 }
 
 func TestRotateActionCSRFProtection(t *testing.T) {
