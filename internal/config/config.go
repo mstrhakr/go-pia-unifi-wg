@@ -13,14 +13,15 @@ import (
 )
 
 const (
-	DefaultAddr             = ":8080"
-	DefaultPIADNS           = "10.0.0.243"
-	DefaultUniFiSite        = "default"
-	DefaultHealthInterval   = 2 * time.Minute
-	DefaultFailureThreshold = 3
-	DefaultRefreshInterval  = 18 * time.Hour
-	DefaultRotationCooldown = 5 * time.Minute
-	DefaultHTTPTimeout      = 20 * time.Second
+	DefaultAddr                = ":8080"
+	DefaultPIADNS              = "10.0.0.243"
+	DefaultUniFiSite           = "default"
+	DefaultHealthInterval      = 2 * time.Minute
+	DefaultFailureThreshold    = 3
+	DefaultRefreshInterval     = 18 * time.Hour
+	DefaultRotationCooldown    = 5 * time.Minute
+	DefaultRotateVerifyTimeout = 25 * time.Second
+	DefaultHTTPTimeout         = 20 * time.Second
 )
 
 // Mode determines which environment variables are required by Load.
@@ -35,29 +36,30 @@ const (
 var sitePattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 
 type Config struct {
-	Addr             string
-	LogLevel         slog.Level
-	PIAUsername      string
-	PIAPassword      string
-	PIARegions       []string
-	PIADNS           string
-	PIADNSExplicit   bool
-	UniFiURL         string
-	UniFiAPIKey      string
-	UniFiSite        string
-	UniFiVPNClient   string
-	UniFiCACertPath  string
-	UniFiCertSHA256  string
-	UniFiSelfHosted  bool
-	HealthInterval   time.Duration
-	FailureThreshold int
-	RefreshInterval  time.Duration
-	RotationCooldown time.Duration
-	StaleRxThreshold time.Duration
-	SyncOnStartup    bool
-	HTTPTimeout      time.Duration
-	DemoMode         bool
-	Missing          []string
+	Addr                string
+	LogLevel            slog.Level
+	PIAUsername         string
+	PIAPassword         string
+	PIARegions          []string
+	PIADNS              string
+	PIADNSExplicit      bool
+	UniFiURL            string
+	UniFiAPIKey         string
+	UniFiSite           string
+	UniFiVPNClient      string
+	UniFiCACertPath     string
+	UniFiCertSHA256     string
+	UniFiSelfHosted     bool
+	HealthInterval      time.Duration
+	FailureThreshold    int
+	RefreshInterval     time.Duration
+	RotationCooldown    time.Duration
+	RotateVerifyTimeout time.Duration
+	StaleRxThreshold    time.Duration
+	SyncOnStartup       bool
+	HTTPTimeout         time.Duration
+	DemoMode            bool
+	Missing             []string
 }
 
 // IsConfigured reports whether all required VPN and UniFi settings are present (or DemoMode is active).
@@ -134,6 +136,7 @@ func LoadDaemonFrom(getenv func(string) string, readFile func(string) ([]byte, e
 		standby.HealthInterval = DefaultHealthInterval
 		standby.RefreshInterval = DefaultRefreshInterval
 		standby.RotationCooldown = DefaultRotationCooldown
+		standby.RotateVerifyTimeout = DefaultRotateVerifyTimeout
 		standby.HTTPTimeout = DefaultHTTPTimeout
 		return standby, nil
 	}
@@ -217,6 +220,18 @@ func LoadFrom(mode Mode, getenv func(string) string, readFile func(string) ([]by
 	cfg.HTTPTimeout, err = parseDurationEnv(getenv, "HTTP_TIMEOUT", DefaultHTTPTimeout, 5*time.Second)
 	if err != nil {
 		return Config{}, err
+	}
+
+	cfg.RotateVerifyTimeout = DefaultRotateVerifyTimeout
+	if rawVerify := strings.TrimSpace(getenv("ROTATE_VERIFY_TIMEOUT")); rawVerify != "" {
+		d, err := time.ParseDuration(rawVerify)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid ROTATE_VERIFY_TIMEOUT: %w", err)
+		}
+		if d < 0 || (d > 0 && d < 5*time.Second) {
+			return Config{}, fmt.Errorf("ROTATE_VERIFY_TIMEOUT must be 0 or >= 5s")
+		}
+		cfg.RotateVerifyTimeout = d
 	}
 
 	if rawStale := strings.TrimSpace(getenv("STALE_RX_THRESHOLD")); rawStale != "" {

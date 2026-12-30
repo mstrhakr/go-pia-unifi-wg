@@ -81,7 +81,7 @@ func Handler(state StateProvider, rotate RotateFunc) http.Handler {
 			return
 		}
 		if rotate != nil {
-			ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+			ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
 			defer cancel()
 			if err := rotate(ctx, "manual"); err != nil && !errors.Is(err, watchdog.ErrRotationInProgress) {
 				// Error is recorded in the snapshot and rendered inside the status alert banner.

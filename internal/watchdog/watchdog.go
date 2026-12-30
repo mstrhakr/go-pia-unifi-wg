@@ -14,7 +14,11 @@ import (
 	"github.com/mstrhakr/go-pia-unifi-wg/internal/unifi"
 )
 
-const maxEvents = 25
+const (
+	maxEvents                 = 25
+	defaultVerifyPollInterval = 3 * time.Second
+	maxVerifyFailoverAttempts = 3
+)
 
 // ErrRotationInProgress is returned when a rotation is requested while one is already running.
 var ErrRotationInProgress = errors.New("rotation already in progress")
@@ -66,11 +70,12 @@ type Snapshot struct {
 
 // Daemon coordinates health polling, zombie detection, proactive rotation, and on-demand sync.
 type Daemon struct {
-	cfg    config.Config
-	pia    PIAClient
-	unifi  UniFiClient
-	logger *slog.Logger
-	now    func() time.Time
+	cfg                config.Config
+	pia                PIAClient
+	unifi              UniFiClient
+	logger             *slog.Logger
+	now                func() time.Time
+	verifyPollInterval time.Duration
 
 	mu                  sync.RWMutex
 	snap                Snapshot
@@ -87,11 +92,12 @@ func New(cfg config.Config, piaClient PIAClient, unifiClient UniFiClient, logger
 		logger = slog.Default()
 	}
 	return &Daemon{
-		cfg:    cfg,
-		pia:    piaClient,
-		unifi:  unifiClient,
-		logger: logger,
-		now:    time.Now,
+		cfg:                cfg,
+		pia:                piaClient,
+		unifi:              unifiClient,
+		logger:             logger,
+		now:                time.Now,
+		verifyPollInterval: defaultVerifyPollInterval,
 		snap: Snapshot{
 			TargetClient:     cfg.UniFiVPNClient,
 			Regions:          append([]string(nil), cfg.PIARegions...),
@@ -385,91 +391,211 @@ func (d *Daemon) rotateWithCapture(ctx context.Context, reason string, dryRun bo
 }
 
 func (d *Daemon) performRotate(ctx context.Context, reason string, dryRun bool, outChanges *[]string) error {
-	networks, err := d.unifi.ListNetworks(ctx)
-	if err != nil {
-		return fmt.Errorf("list UniFi networks: %w", err)
-	}
-	entry, err := unifi.FindWireGuardClient(networks, d.cfg.UniFiVPNClient)
-	if err != nil {
-		return err
-	}
-	assessment, err := unifi.AssessRow(entry)
-	if err != nil {
-		return err
+	maxAttempts := 1
+	verify := !dryRun && d.cfg.RotateVerifyTimeout > 0
+	if verify {
+		maxAttempts = maxVerifyFailoverAttempts
 	}
 
-	dns := d.cfg.PIADNS
-	if !d.cfg.PIADNSExplicit && assessment.ExistingDNS != "" {
-		dns = assessment.ExistingDNS
-	}
+	var lastStatus string
+	var lastServerCN string
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		networks, err := d.unifi.ListNetworks(ctx)
+		if err != nil {
+			return fmt.Errorf("list UniFi networks: %w", err)
+		}
+		entry, err := unifi.FindWireGuardClient(networks, d.cfg.UniFiVPNClient)
+		if err != nil {
+			return err
+		}
+		assessment, err := unifi.AssessRow(entry)
+		if err != nil {
+			return err
+		}
 
-	prov, err := d.pia.Provision(ctx, d.cfg.PIAUsername, d.cfg.PIAPassword, d.cfg.PIARegions)
-	if err != nil {
-		return fmt.Errorf("provision PIA WireGuard: %w", err)
-	}
+		dns := d.cfg.PIADNS
+		if !d.cfg.PIADNSExplicit && assessment.ExistingDNS != "" {
+			dns = assessment.ExistingDNS
+		}
 
-	conf := pia.BuildConfigWithServer(prov.Keys, prov.Peer, dns, prov.Region.Name, prov.Server.CN)
-	next, changes, err := unifi.PatchRow(entry, prov.Keys, prov.Peer, conf, prov.Region.ID)
-	if err != nil {
-		return fmt.Errorf("patch UniFi row: %w", err)
-	}
-	if outChanges != nil {
-		*outChanges = changes
-	}
+		regions := rotateRegions(d.cfg.PIARegions, attempt)
+		prov, err := d.pia.Provision(ctx, d.cfg.PIAUsername, d.cfg.PIAPassword, regions)
+		if err != nil {
+			return fmt.Errorf("provision PIA WireGuard: %w", err)
+		}
 
-	if dryRun {
-		d.logger.Info("dry run complete; UniFi not modified",
+		conf := pia.BuildConfigWithServer(prov.Keys, prov.Peer, dns, prov.Region.Name, prov.Server.CN)
+		next, changes, err := unifi.PatchRow(entry, prov.Keys, prov.Peer, conf, prov.Region.ID)
+		if err != nil {
+			return fmt.Errorf("patch UniFi row: %w", err)
+		}
+		if outChanges != nil {
+			*outChanges = changes
+		}
+
+		if dryRun {
+			d.logger.Info("dry run complete; UniFi not modified",
+				"client", assessment.Name,
+				"mode", assessment.Mode,
+				"server", prov.Server.CN,
+				"endpoint", fmt.Sprintf("%s:%d", prov.Peer.ServerIP, prov.Peer.ServerPort),
+				"changes", changes)
+			d.recordEvent("info", fmt.Sprintf("dry run prepared %s (%s)", prov.Server.CN, prov.Region.ID))
+			return nil
+		}
+
+		stored, err := d.unifi.UpdateNetwork(ctx, assessment.ID, next)
+		if err != nil {
+			return fmt.Errorf("update UniFi VPN client: %w", err)
+		}
+		if err := unifi.VerifyEcho(next, stored); err != nil {
+			return err
+		}
+
+		endpoint := fmt.Sprintf("%s:%d", prov.Peer.ServerIP, prov.Peer.ServerPort)
+		d.mu.Lock()
+		d.snap.TargetID = assessment.ID
+		d.snap.TargetClient = assessment.Name
+		d.snap.TargetMode = assessment.Mode
+		d.snap.CurrentServerCN = prov.Server.CN
+		d.snap.CurrentEndpoint = endpoint
+		d.snap.CurrentPeerIP = prov.Peer.PeerIP
+		d.snap.CurrentRegion = prov.Region.ID
+		d.mu.Unlock()
+
+		if verify {
+			connected, status, err := d.verifyTunnelConnected(ctx, assessment.ID)
+			if err != nil {
+				return err
+			}
+			lastStatus = status
+			lastServerCN = prov.Server.CN
+			if !connected {
+				if attempt+1 < maxAttempts {
+					msg := fmt.Sprintf("tunnel %s after %s on %s; failing over (attempt %d/%d)", status, d.cfg.RotateVerifyTimeout, prov.Server.CN, attempt+1, maxAttempts)
+					d.logger.Warn("post-rotation verification failed; retrying", "client", assessment.Name, "server", prov.Server.CN, "status", status, "attempt", attempt+1, "max_attempts", maxAttempts)
+					d.recordEvent("warn", msg)
+					continue
+				}
+				return fmt.Errorf("tunnel did not reach CONNECTED after %d attempt(s) (last status: %s on %s)", maxAttempts, lastStatus, lastServerCN)
+			}
+		}
+
+		now := d.now()
+		d.mu.Lock()
+		d.snap.LastRotationAt = now
+		d.snap.LastRotationReason = reason
+		d.snap.LastRotationError = ""
+		d.snap.ConsecutiveFailures = 0
+		d.snap.NextRefreshAt = now.Add(d.cfg.RefreshInterval)
+		d.lastRxBytes = nil
+		d.lastRxChangeAt = time.Time{}
+		d.appendEventLocked("info", fmt.Sprintf("rotated to %s (%s, %s)", prov.Server.CN, endpoint, reason))
+		d.mu.Unlock()
+
+		select {
+		case d.refreshResetCh <- struct{}{}:
+		default:
+		}
+
+		d.logger.Info("WireGuard rotation completed",
 			"client", assessment.Name,
 			"mode", assessment.Mode,
+			"region", prov.Region.ID,
 			"server", prov.Server.CN,
-			"endpoint", fmt.Sprintf("%s:%d", prov.Peer.ServerIP, prov.Peer.ServerPort),
+			"endpoint", endpoint,
+			"peer_ip", prov.Peer.PeerIP,
+			"attempt", attempt+1,
 			"changes", changes)
-		d.recordEvent("info", fmt.Sprintf("dry run prepared %s (%s)", prov.Server.CN, prov.Region.ID))
 		return nil
 	}
+	return fmt.Errorf("tunnel did not reach CONNECTED after %d attempt(s) (last status: %s on %s)", maxAttempts, lastStatus, lastServerCN)
+}
 
-	stored, err := d.unifi.UpdateNetwork(ctx, assessment.ID, next)
-	if err != nil {
-		return fmt.Errorf("update UniFi VPN client: %w", err)
+func (d *Daemon) verifyTunnelConnected(ctx context.Context, targetID string) (bool, string, error) {
+	interval := d.verifyPollInterval
+	if interval <= 0 {
+		interval = defaultVerifyPollInterval
 	}
-	if err := unifi.VerifyEcho(next, stored); err != nil {
-		return err
+	deadline := d.now().Add(d.cfg.RotateVerifyTimeout)
+	lastStatus := "UNKNOWN"
+
+	for {
+		remaining := deadline.Sub(d.now())
+		if remaining <= 0 {
+			return false, lastStatus, nil
+		}
+		wait := interval
+		if remaining < wait {
+			wait = remaining
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return false, lastStatus, ctx.Err()
+		case <-timer.C:
+		}
+
+		conns, err := d.unifi.VPNConnections(ctx)
+		if err != nil {
+			d.logger.Warn("post-rotation VPN status poll failed", "error", err)
+			continue
+		}
+		var matched *unifi.VPNConnection
+		for i := range conns {
+			if conns[i].NetworkID == targetID {
+				matched = &conns[i]
+				break
+			}
+		}
+		if matched == nil {
+			lastStatus = "MISSING"
+			continue
+		}
+		status := strings.ToUpper(strings.TrimSpace(matched.Status))
+		if status == "" {
+			status = "UNKNOWN"
+		}
+		lastStatus = status
+		if status == "CONNECTED" {
+			now := d.now()
+			d.mu.Lock()
+			d.snap.LastPollAt = now
+			d.snap.LastPollError = ""
+			d.snap.TunnelStatus = "CONNECTED"
+			d.snap.TunnelNotes = append([]string(nil), matched.Notes...)
+			if matched.RxBytes != nil {
+				v := *matched.RxBytes
+				d.snap.RxBytes = &v
+			} else {
+				d.snap.RxBytes = nil
+			}
+			if matched.TxBytes != nil {
+				v := *matched.TxBytes
+				d.snap.TxBytes = &v
+			} else {
+				d.snap.TxBytes = nil
+			}
+			d.mu.Unlock()
+			return true, "CONNECTED", nil
+		}
 	}
+}
 
-	now := d.now()
-	endpoint := fmt.Sprintf("%s:%d", prov.Peer.ServerIP, prov.Peer.ServerPort)
-	d.mu.Lock()
-	d.snap.TargetID = assessment.ID
-	d.snap.TargetClient = assessment.Name
-	d.snap.TargetMode = assessment.Mode
-	d.snap.LastRotationAt = now
-	d.snap.LastRotationReason = reason
-	d.snap.LastRotationError = ""
-	d.snap.ConsecutiveFailures = 0
-	d.snap.CurrentServerCN = prov.Server.CN
-	d.snap.CurrentEndpoint = endpoint
-	d.snap.CurrentPeerIP = prov.Peer.PeerIP
-	d.snap.CurrentRegion = prov.Region.ID
-	d.snap.NextRefreshAt = now.Add(d.cfg.RefreshInterval)
-	d.lastRxBytes = nil
-	d.lastRxChangeAt = time.Time{}
-	d.appendEventLocked("info", fmt.Sprintf("rotated to %s (%s, %s)", prov.Server.CN, endpoint, reason))
-	d.mu.Unlock()
-
-	select {
-	case d.refreshResetCh <- struct{}{}:
-	default:
+func rotateRegions(regions []string, shift int) []string {
+	if len(regions) == 0 {
+		return nil
 	}
-
-	d.logger.Info("WireGuard rotation completed",
-		"client", assessment.Name,
-		"mode", assessment.Mode,
-		"region", prov.Region.ID,
-		"server", prov.Server.CN,
-		"endpoint", endpoint,
-		"peer_ip", prov.Peer.PeerIP,
-		"changes", changes)
-	return nil
+	out := make([]string, len(regions))
+	offset := shift % len(regions)
+	for i := range regions {
+		out[i] = regions[(i+offset)%len(regions)]
+	}
+	return out
 }
 
 func (d *Daemon) recordEvent(level, msg string) {

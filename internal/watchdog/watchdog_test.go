@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -15,16 +16,18 @@ import (
 )
 
 type fakePIA struct {
-	mu      sync.Mutex
-	calls   int
-	err     error
-	started chan struct{}
-	release chan struct{}
+	mu          sync.Mutex
+	calls       int
+	regionsSeen [][]string
+	err         error
+	started     chan struct{}
+	release     chan struct{}
 }
 
 func (f *fakePIA) Provision(ctx context.Context, user, pass string, regions []string) (*pia.ProvisionResult, error) {
 	f.mu.Lock()
 	f.calls++
+	f.regionsSeen = append(f.regionsSeen, append([]string(nil), regions...))
 	started := f.started
 	release := f.release
 	err := f.err
@@ -59,11 +62,13 @@ func (f *fakePIA) Provision(ctx context.Context, user, pass string, regions []st
 }
 
 type fakeUniFi struct {
-	mu      sync.Mutex
-	row     map[string]any
-	conns   []unifi.VPNConnection
-	connErr error
-	updates int
+	mu        sync.Mutex
+	row       map[string]any
+	conns     []unifi.VPNConnection
+	connFn    func(updates int, pollCall int) []unifi.VPNConnection
+	connErr   error
+	updates   int
+	pollCalls int
 }
 
 func newFakeUniFi() *fakeUniFi {
@@ -101,8 +106,12 @@ func (f *fakeUniFi) UpdateNetwork(ctx context.Context, id string, entry map[stri
 func (f *fakeUniFi) VPNConnections(ctx context.Context) ([]unifi.VPNConnection, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.pollCalls++
 	if f.connErr != nil {
 		return nil, f.connErr
+	}
+	if f.connFn != nil {
+		return f.connFn(f.updates, f.pollCalls), nil
 	}
 	return append([]unifi.VPNConnection(nil), f.conns...), nil
 }
@@ -327,5 +336,100 @@ func TestStartupHydratesSnapshotWithoutRotation(t *testing.T) {
 	mSnap := dm.Snapshot()
 	if mSnap.CurrentEndpoint != "203.0.113.12:1337" || mSnap.CurrentPeerIP != "10.12.34.56" {
 		t.Fatalf("unexpected hydrated manual snapshot: %+v", mSnap)
+	}
+}
+
+func TestRotateVerifySucceedsOnRetryPoll(t *testing.T) {
+	cfg := testConfig()
+	cfg.RotateVerifyTimeout = 40 * time.Millisecond
+	fp := &fakePIA{}
+	fu := newFakeUniFi()
+	fu.connFn = func(updates, pollCall int) []unifi.VPNConnection {
+		if pollCall == 1 {
+			return []unifi.VPNConnection{{NetworkID: "wg1", Status: "CONNECTING"}}
+		}
+		return []unifi.VPNConnection{{NetworkID: "wg1", Status: "CONNECTED"}}
+	}
+	d := New(cfg, fp, fu, quietLogger())
+	d.verifyPollInterval = 5 * time.Millisecond
+
+	if err := d.TriggerRotate(context.Background(), "manual"); err != nil {
+		t.Fatalf("TriggerRotate() error = %v", err)
+	}
+	if fp.calls != 1 || fu.updates != 1 {
+		t.Fatalf("expected 1 attempt, got pia=%d updates=%d", fp.calls, fu.updates)
+	}
+	if d.Snapshot().TunnelStatus != "CONNECTED" {
+		t.Fatalf("expected CONNECTED status, got %q", d.Snapshot().TunnelStatus)
+	}
+}
+
+func TestRotateVerifyFailsOverToNextRegion(t *testing.T) {
+	cfg := testConfig()
+	cfg.PIARegions = []string{"ca_toronto", "ca_ontario"}
+	cfg.RotateVerifyTimeout = 25 * time.Millisecond
+	fp := &fakePIA{}
+	fu := newFakeUniFi()
+	fu.connFn = func(updates, pollCall int) []unifi.VPNConnection {
+		if updates == 1 {
+			return []unifi.VPNConnection{{NetworkID: "wg1", Status: "CONNECTING"}}
+		}
+		return []unifi.VPNConnection{{NetworkID: "wg1", Status: "CONNECTED"}}
+	}
+	d := New(cfg, fp, fu, quietLogger())
+	d.verifyPollInterval = 5 * time.Millisecond
+
+	if err := d.TriggerRotate(context.Background(), "health_failure"); err != nil {
+		t.Fatalf("TriggerRotate() failover error = %v", err)
+	}
+	if fp.calls != 2 || fu.updates != 2 {
+		t.Fatalf("expected 2 attempts, got pia=%d updates=%d", fp.calls, fu.updates)
+	}
+	if len(fp.regionsSeen) != 2 || fp.regionsSeen[0][0] != "ca_toronto" || fp.regionsSeen[1][0] != "ca_ontario" {
+		t.Fatalf("expected rotated regions on failover, got %#v", fp.regionsSeen)
+	}
+	if d.Snapshot().TunnelStatus != "CONNECTED" {
+		t.Fatalf("expected CONNECTED after failover, got %q", d.Snapshot().TunnelStatus)
+	}
+}
+
+func TestRotateVerifyExhaustsAttempts(t *testing.T) {
+	cfg := testConfig()
+	cfg.RotateVerifyTimeout = 15 * time.Millisecond
+	fp := &fakePIA{}
+	fu := newFakeUniFi()
+	fu.conns = []unifi.VPNConnection{{NetworkID: "wg1", Status: "CONNECTING"}}
+	d := New(cfg, fp, fu, quietLogger())
+	d.verifyPollInterval = 5 * time.Millisecond
+
+	err := d.TriggerRotate(context.Background(), "manual")
+	if err == nil || !strings.Contains(err.Error(), "3 attempt(s)") || !strings.Contains(err.Error(), "CONNECTING") {
+		t.Fatalf("expected exhaustion error, got %v", err)
+	}
+	if fp.calls != 3 || fu.updates != 3 {
+		t.Fatalf("expected 3 attempts, got pia=%d updates=%d", fp.calls, fu.updates)
+	}
+	if d.Snapshot().LastRotationError == "" {
+		t.Fatal("expected LastRotationError populated")
+	}
+}
+
+func TestRotateVerifyRespectsCancellation(t *testing.T) {
+	cfg := testConfig()
+	cfg.RotateVerifyTimeout = 5 * time.Second
+	fp := &fakePIA{}
+	fu := newFakeUniFi()
+	fu.conns = []unifi.VPNConnection{{NetworkID: "wg1", Status: "CONNECTING"}}
+	d := New(cfg, fp, fu, quietLogger())
+	d.verifyPollInterval = 50 * time.Millisecond
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	err := d.TriggerRotate(ctx, "manual")
+	if !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context cancellation error, got %v", err)
+	}
+	if fp.calls != 1 {
+		t.Fatalf("expected no retry after cancellation, got pia=%d", fp.calls)
 	}
 }
