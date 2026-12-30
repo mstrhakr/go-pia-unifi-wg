@@ -114,9 +114,6 @@ jobs:
         with:
           name: image-${{ inputs.tag }}
           path: images
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
-        with:
-          version: v0.39.0
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550
         with:
           registry: ghcr.io
@@ -146,6 +143,8 @@ jobs:
             test -n "$arm64_digest"
             test "$(docker buildx imagetools inspect --raw "$image@$amd64_digest" | jq -r '.config.digest')" = "$expected_amd64"
             test "$(docker buildx imagetools inspect --raw "$image@$arm64_digest" | jq -r '.config.digest')" = "$expected_arm64"
+            amd64_ref="$image@$amd64_digest"
+            arm64_ref="$image@$arm64_digest"
             digest="$(jq -r '.digest' manifest.json)"
             existing=true
           elif ! grep -Eq 'manifest unknown|no such manifest|name unknown|not found' manifest-error.txt; then
@@ -160,17 +159,23 @@ jobs:
           if [[ "$existing" = false ]]; then
             docker tag release-candidate:amd64 "$image:$TAG-amd64"
             docker tag release-candidate:arm64 "$image:$TAG-arm64"
-            docker push "$image:$TAG-amd64"
-            docker push "$image:$TAG-arm64"
-            amd64_ref="$(docker image inspect "$image:$TAG-amd64" --format '{{index .RepoDigests 0}}')"
-            arm64_ref="$(docker image inspect "$image:$TAG-arm64" --format '{{index .RepoDigests 0}}')"
-            docker buildx imagetools create --tag "$image:$TAG" "$amd64_ref" "$arm64_ref"
-            digest="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$image:$TAG")"
+            amd64_digest="$(docker push "$image:$TAG-amd64" | tee /dev/stderr | awk '/digest: sha256:/ {d=$3} END {print d}')"
+            arm64_digest="$(docker push "$image:$TAG-arm64" | tee /dev/stderr | awk '/digest: sha256:/ {d=$3} END {print d}')"
+            [[ "$amd64_digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+            [[ "$arm64_digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+            amd64_ref="$image@$amd64_digest"
+            arm64_ref="$image@$arm64_digest"
+            echo "Creating multi-arch manifest $image:$TAG from $amd64_ref and $arm64_ref"
+            docker manifest create --amend "$image:$TAG" "$amd64_ref" "$arm64_ref"
+            digest="$(docker manifest push --purge "$image:$TAG" | tee /dev/stderr | grep -oE 'sha256:[a-f0-9]{64}' | tail -n 1)"
           fi
           [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
           current="$(gh api "repos/$REPOSITORY/commits/main" --jq .sha)"
           if [[ "$CHANNEL" != dev || "$current" = "$SHA" ]]; then
-            docker buildx imagetools create --tag "$image:$ALIAS" "$image@$digest"
+            echo "Updating multi-arch alias $image:$ALIAS from $amd64_ref and $arm64_ref"
+            docker manifest create --amend "$image:$ALIAS" "$amd64_ref" "$arm64_ref"
+            alias_digest="$(docker manifest push --purge "$image:$ALIAS" | tee /dev/stderr | grep -oE 'sha256:[a-f0-9]{64}' | tail -n 1)"
+            [[ "$alias_digest" =~ ^sha256:[a-f0-9]{64}$ ]]
           fi
           echo "image=$image" >> "$GITHUB_OUTPUT"
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
