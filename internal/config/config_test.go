@@ -117,6 +117,9 @@ func TestLoadValidationErrors(t *testing.T) {
 		{"short refresh", func(e map[string]string) { e["REFRESH_INTERVAL"] = "10m" }, "REFRESH_INTERVAL"},
 		{"short stale", func(e map[string]string) { e["STALE_RX_THRESHOLD"] = "30s" }, "STALE_RX_THRESHOLD"},
 		{"bad threshold", func(e map[string]string) { e["FAILURE_THRESHOLD"] = "0" }, "FAILURE_THRESHOLD"},
+		{"short verify", func(e map[string]string) { e["ROTATE_VERIFY_TIMEOUT"] = "2s" }, "ROTATE_VERIFY_TIMEOUT"},
+		{"negative verify", func(e map[string]string) { e["ROTATE_VERIFY_TIMEOUT"] = "-1s" }, "ROTATE_VERIFY_TIMEOUT"},
+		{"invalid verify", func(e map[string]string) { e["ROTATE_VERIFY_TIMEOUT"] = "abc" }, "ROTATE_VERIFY_TIMEOUT"},
 		{"bad fingerprint", func(e map[string]string) { e["UNIFI_CERT_SHA256"] = "abc" }, "UNIFI_CERT_SHA256"},
 		{"missing region", func(e map[string]string) { delete(e, "PIA_REGION") }, "PIA_REGION"},
 	}
@@ -140,6 +143,9 @@ func TestLoadDaemonDemoAndStandby(t *testing.T) {
 	if !demo.DemoMode || !demo.IsConfigured() {
 		t.Fatalf("expected demo configured state: %+v", demo)
 	}
+	if demo.RotateVerifyTimeout != 0 {
+		t.Fatalf("expected DEMO_MODE RotateVerifyTimeout=0, got %s", demo.RotateVerifyTimeout)
+	}
 
 	standby, err := LoadDaemonFrom(mapEnv(map[string]string{}), mapFiles(nil))
 	if err != nil {
@@ -148,8 +154,31 @@ func TestLoadDaemonDemoAndStandby(t *testing.T) {
 	if standby.IsConfigured() || len(standby.Missing) == 0 {
 		t.Fatalf("expected unconfigured standby: %+v", standby)
 	}
+	if standby.RotateVerifyTimeout != DefaultRotateVerifyTimeout {
+		t.Fatalf("expected standby RotateVerifyTimeout=%s, got %s", DefaultRotateVerifyTimeout, standby.RotateVerifyTimeout)
+	}
 
 	if _, err := LoadDaemonFrom(mapEnv(map[string]string{"UNIFI_URL": "https://192.168.1.1"}), mapFiles(nil)); err == nil {
 		t.Fatal("expected error for partial daemon configuration")
+	}
+}
+
+func TestRotateVerifyTimeoutConfig(t *testing.T) {
+	env := baseDaemonEnv()
+	cfg, err := LoadFrom(ModeDaemon, mapEnv(env), mapFiles(nil))
+	if err != nil || cfg.RotateVerifyTimeout != DefaultRotateVerifyTimeout {
+		t.Fatalf("default RotateVerifyTimeout = %s, err=%v", cfg.RotateVerifyTimeout, err)
+	}
+
+	env["ROTATE_VERIFY_TIMEOUT"] = "0s"
+	cfg, err = LoadFrom(ModeDaemon, mapEnv(env), mapFiles(nil))
+	if err != nil || cfg.RotateVerifyTimeout != 0 {
+		t.Fatalf("disabled RotateVerifyTimeout = %s, err=%v", cfg.RotateVerifyTimeout, err)
+	}
+
+	env["ROTATE_VERIFY_TIMEOUT"] = "15s"
+	cfg, err = LoadFrom(ModeDaemon, mapEnv(env), mapFiles(nil))
+	if err != nil || cfg.RotateVerifyTimeout != 15*time.Second {
+		t.Fatalf("custom RotateVerifyTimeout = %s, err=%v", cfg.RotateVerifyTimeout, err)
 	}
 }

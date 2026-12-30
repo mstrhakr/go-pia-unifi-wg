@@ -325,3 +325,51 @@ func TestProvisionFlow(t *testing.T) {
 		t.Fatalf("unexpected ProvisionResult: %+v", res)
 	}
 }
+
+func TestProvisionFallsBackToSecondRegion(t *testing.T) {
+	const cn = "ca-toronto401.privacy.network"
+	caPEM, leafCert := makeTestCAAndLeaf(t, cn)
+	serverKP, _ := GenerateKeyPair()
+
+	apiSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/client/v2/token":
+			_ = json.NewEncoder(w).Encode(map[string]string{"token": "tok-fallback"})
+		case "/vpninfo/servers/v6":
+			fmt.Fprintf(w, "{\"groups\":{\"wg\":[{\"ports\":[1337]}]},\"regions\":[{\"id\":\"ca_ontario\",\"name\":\"CA Ontario\",\"country\":\"CA\",\"servers\":{\"wg\":[{\"ip\":\"198.51.100.1\",\"cn\":\"ca-ontario401.privacy.network\"}]}},{\"id\":\"ca_toronto\",\"name\":\"CA Toronto\",\"country\":\"CA\",\"servers\":{\"wg\":[{\"ip\":\"198.51.100.2\",\"cn\":\"%s\"}]}}]}\n\nSIG==\n", cn)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer apiSrv.Close()
+
+	// Single TLS server presenting only CA Toronto's cert; Ontario fails hostname verification.
+	wgSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"status":      "OK",
+			"peer_ip":     "10.2.3.4",
+			"server_key":  serverKP.PublicKey,
+			"server_ip":   "198.51.100.2",
+			"server_port": 1337,
+		})
+	}))
+	wgSrv.TLS = &tls.Config{Certificates: []tls.Certificate{leafCert}}
+	wgSrv.StartTLS()
+	defer wgSrv.Close()
+
+	c := &Client{
+		TokenURL:       apiSrv.URL + "/api/client/v2/token",
+		ServerListURL:  apiSrv.URL + "/vpninfo/servers/v6",
+		CACertPEM:      caPEM,
+		HTTPClient:     apiSrv.Client(),
+		AddKeyDialAddr: wgSrv.Listener.Addr().String(),
+		Timeout:        5 * time.Second,
+	}
+	res, err := c.Provision(context.Background(), "p123", "pw", []string{"ca_ontario", "ca_toronto"})
+	if err != nil {
+		t.Fatalf("Provision() fallback error = %v", err)
+	}
+	if res.Region.ID != "ca_toronto" || res.Server.CN != cn || res.Peer.PeerIP != "10.2.3.4" {
+		t.Fatalf("unexpected fallback ProvisionResult: %+v", res)
+	}
+}

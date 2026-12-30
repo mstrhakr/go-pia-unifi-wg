@@ -395,8 +395,8 @@ func validateAddKey(raw []byte) (AddKeyResult, error) {
 	}, nil
 }
 
-// Provision logs in, fetches the server list, selects the first available region from regionIDs,
-// generates a fresh X25519 keypair, and registers it with up to 3 candidate servers.
+// Provision logs in, fetches the server list, iterates matching regions from regionIDs in priority
+// order, generates a fresh X25519 keypair, and registers it with up to 3 candidate servers per region.
 func (c *Client) Provision(ctx context.Context, username, password string, regionIDs []string) (*ProvisionResult, error) {
 	if len(regionIDs) == 0 {
 		return nil, errors.New("at least one PIA region id is required")
@@ -410,8 +410,8 @@ func (c *Client) Provision(ctx context.Context, username, password string, regio
 		return nil, err
 	}
 
-	region, ok := findFirstRegion(list.Regions, regionIDs)
-	if !ok {
+	regions := findMatchingRegions(list.Regions, regionIDs)
+	if len(regions) == 0 {
 		return nil, fmt.Errorf("none of the configured PIA regions (%s) are available with WireGuard", strings.Join(regionIDs, ", "))
 	}
 
@@ -419,45 +419,56 @@ func (c *Client) Provision(ctx context.Context, username, password string, regio
 	if permFn == nil {
 		permFn = cryptoPerm
 	}
-	order := permFn(len(region.Servers))
-	attempts := len(order)
-	if attempts > maxRegisterAttempts {
-		attempts = maxRegisterAttempts
-	}
 
+	totalAttempts := 0
 	var lastErr error
-	for i := 0; i < attempts; i++ {
-		if err := ctx.Err(); err != nil {
-			return nil, err
+	for _, region := range regions {
+		order := permFn(len(region.Servers))
+		attempts := len(order)
+		if attempts > maxRegisterAttempts {
+			attempts = maxRegisterAttempts
 		}
-		server := region.Servers[order[i]]
-		keys, err := GenerateKeyPair()
-		if err != nil {
-			return nil, err
+		for i := 0; i < attempts; i++ {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			totalAttempts++
+			server := region.Servers[order[i]]
+			keys, err := GenerateKeyPair()
+			if err != nil {
+				return nil, err
+			}
+			peer, err := c.AddKey(ctx, token, keys.PublicKey, server, list.WireGuardPort)
+			if err == nil {
+				return &ProvisionResult{
+					Region: region,
+					Server: server,
+					Keys:   keys,
+					Peer:   peer,
+				}, nil
+			}
+			lastErr = err
 		}
-		peer, err := c.AddKey(ctx, token, keys.PublicKey, server, list.WireGuardPort)
-		if err == nil {
-			return &ProvisionResult{
-				Region: region,
-				Server: server,
-				Keys:   keys,
-				Peer:   peer,
-			}, nil
-		}
-		lastErr = err
 	}
-	return nil, fmt.Errorf("failed to register key in region %s after %d attempt(s): %w", region.ID, attempts, lastErr)
+	return nil, fmt.Errorf("failed to register key across %d region(s) after %d attempt(s): %w", len(regions), totalAttempts, lastErr)
 }
 
-func findFirstRegion(regions []Region, wanted []string) (Region, bool) {
+func findMatchingRegions(regions []Region, wanted []string) []Region {
+	var matched []Region
+	seen := make(map[string]bool, len(wanted))
 	for _, id := range wanted {
+		if seen[id] {
+			continue
+		}
 		for _, r := range regions {
 			if r.ID == id {
-				return r, true
+				matched = append(matched, r)
+				seen[id] = true
+				break
 			}
 		}
 	}
-	return Region{}, false
+	return matched
 }
 
 func readBounded(r io.Reader) ([]byte, error) {

@@ -71,6 +71,7 @@ Secrets also support Docker-secret `*_FILE` variants: `PIA_USERNAME_FILE`, `PIA_
 | `FAILURE_THRESHOLD` | No | `3` | Consecutive unhealthy checks before self-heal rotation. |
 | `REFRESH_INTERVAL` | No | `18h` | Proactive rotation interval before PIA's ~24h expiry (min `1h`). |
 | `ROTATION_COOLDOWN` | No | `5m` | Minimum wait between rotation attempts (min `10s`). |
+| `ROTATE_VERIFY_TIMEOUT` | No | `25s` | Post-rotation handshake verification window before failing over (`0s` disables, min `5s`). |
 | `STALE_RX_THRESHOLD` | No | `0s` | Optional zombie check when `rx_bytes` is exposed by firmware (`0s` disables, min `1m`). |
 | `SYNC_ON_STARTUP` | No | `false` | Trigger a rotation immediately on startup. |
 | `HTTP_TIMEOUT` | No | `20s` | HTTP request timeout (min `5s`). |
