@@ -74,6 +74,9 @@ Secrets also support Docker-secret `*_FILE` variants: `PIA_USERNAME_FILE`, `PIA_
 | `ROTATE_VERIFY_TIMEOUT` | No | `25s` | Post-rotation handshake verification window before failing over (`0s` disables, min `5s`). |
 | `STALE_RX_THRESHOLD` | No | `0s` | Optional zombie check when `rx_bytes` is exposed by firmware (`0s` disables, min `1m`). |
 | `SYNC_ON_STARTUP` | No | `false` | Trigger a rotation immediately on startup. |
+| `NOTIFY_URL` | No | — | Optional webhook URL (`ntfy`, Discord, Gotify, Pushover, or generic JSON). Supports `NOTIFY_URL_FILE`. |
+| `NOTIFY_FORMAT` | No | `auto` | Payload format: `auto`, `generic`, `discord`, `ntfy`, `gotify`, or `pushover`. |
+| `NOTIFY_COOLDOWN` | No | `30m` | Minimum interval between duplicate failure alerts (`0s` disables deduplication). |
 | `HTTP_TIMEOUT` | No | `20s` | HTTP request timeout (min `5s`). |
 | `APP_ADDR` | No | `:8080` | Bind address for status UI and `/healthz`. |
 | `APP_LOG_LEVEL` | No | `info` | JSON log level (`debug`, `info`, `warn`, `error`). |

@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/mstrhakr/go-pia-unifi-wg/internal/config"
+	"github.com/mstrhakr/go-pia-unifi-wg/internal/notify"
 	"github.com/mstrhakr/go-pia-unifi-wg/internal/pia"
 	"github.com/mstrhakr/go-pia-unifi-wg/internal/unifi"
 	"github.com/mstrhakr/go-pia-unifi-wg/internal/watchdog"
@@ -170,6 +171,11 @@ func runOnce(ctx context.Context, cfg config.Config, logger *slog.Logger, dryRun
 	}
 	piaClient := pia.NewClient(cfg.HTTPTimeout)
 	d := watchdog.New(cfg, piaClient, uniFiClient, logger)
+	if !dryRun {
+		if err := attachNotifier(d, cfg, logger); err != nil {
+			return err
+		}
+	}
 	changes, err := d.RotateOnce(ctx, "once", dryRun)
 	if err != nil {
 		return err
@@ -228,6 +234,9 @@ func runDaemon(ctx context.Context, cfg config.Config, logger *slog.Logger) erro
 		}
 		piaClient := pia.NewClient(cfg.HTTPTimeout)
 		daemon := watchdog.New(cfg, piaClient, uniFiClient, logger)
+		if err := attachNotifier(daemon, cfg, logger); err != nil {
+			return err
+		}
 		daemonDone = make(chan struct{})
 		go func() {
 			defer close(daemonDone)
@@ -280,6 +289,24 @@ func newUniFiClient(cfg config.Config) (*unifi.Client, error) {
 		CertSHA256: cfg.UniFiCertSHA256,
 		Timeout:    cfg.HTTPTimeout,
 	})
+}
+
+func attachNotifier(d *watchdog.Daemon, cfg config.Config, logger *slog.Logger) error {
+	if cfg.NotifyURL == "" {
+		return nil
+	}
+	sender, err := notify.NewSender(notify.Options{
+		URL:      cfg.NotifyURL,
+		Format:   cfg.NotifyFormat,
+		Cooldown: cfg.NotifyCooldown,
+		Timeout:  cfg.HTTPTimeout,
+	})
+	if err != nil {
+		return err
+	}
+	d.SetNotifier(sender)
+	logger.Info("webhook notifications enabled", "notify_format", sender.Format(), "cooldown", cfg.NotifyCooldown)
+	return nil
 }
 
 func checkHealth(addr string) error {

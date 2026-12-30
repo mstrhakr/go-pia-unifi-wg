@@ -2,6 +2,7 @@ package watchdog
 
 import (
 	"context"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/mstrhakr/go-pia-unifi-wg/internal/config"
+	"github.com/mstrhakr/go-pia-unifi-wg/internal/notify"
 	"github.com/mstrhakr/go-pia-unifi-wg/internal/pia"
 	"github.com/mstrhakr/go-pia-unifi-wg/internal/unifi"
 )
@@ -33,6 +35,11 @@ type UniFiClient interface {
 	ListNetworks(ctx context.Context) ([]map[string]any, error)
 	UpdateNetwork(ctx context.Context, id string, entry map[string]any) (map[string]any, error)
 	VPNConnections(ctx context.Context) ([]unifi.VPNConnection, error)
+}
+
+// Notifier dispatches optional outbound alerts.
+type Notifier interface {
+	Send(ctx context.Context, evt notify.Event) error
 }
 
 // Event is a timestamped, secret-free audit record shown in the status UI.
@@ -73,6 +80,7 @@ type Daemon struct {
 	cfg                config.Config
 	pia                PIAClient
 	unifi              UniFiClient
+	notifier           Notifier
 	logger             *slog.Logger
 	now                func() time.Time
 	verifyPollInterval time.Duration
@@ -82,6 +90,7 @@ type Daemon struct {
 	lastRotationAttempt time.Time
 	lastRxBytes         *int64
 	lastRxChangeAt      time.Time
+	alertedOutage       bool
 	refreshResetCh      chan struct{}
 	rotateMu            sync.Mutex
 }
@@ -106,6 +115,13 @@ func New(cfg config.Config, piaClient PIAClient, unifiClient UniFiClient, logger
 		},
 		refreshResetCh: make(chan struct{}, 1),
 	}
+}
+
+// SetNotifier attaches an optional outbound notification sender.
+func (d *Daemon) SetNotifier(n Notifier) {
+	d.mu.Lock()
+	d.notifier = n
+	d.mu.Unlock()
 }
 
 // Snapshot returns a copy of the daemon's current status.
@@ -182,7 +198,20 @@ func (d *Daemon) CheckHealth(ctx context.Context) {
 		d.mu.Lock()
 		d.snap.LastPollAt = d.now()
 		d.snap.LastPollError = err.Error()
+		clientName := d.snap.TargetClient
+		if isCertError(err) {
+			d.alertedOutage = true
+		}
 		d.mu.Unlock()
+		if isCertError(err) {
+			d.sendNotification(ctx, notify.Event{
+				Kind:     notify.EventCertMismatch,
+				Severity: "error",
+				Title:    "UniFi TLS certificate verification failed",
+				Message:  fmt.Sprintf("Client %q: %s. Re-run -diagnose and update UNIFI_CERT_SHA256 or UNIFI_CA_CERT_PATH.", clientName, err.Error()),
+				Client:   clientName,
+			})
+		}
 		return
 	}
 
@@ -193,7 +222,20 @@ func (d *Daemon) CheckHealth(ctx context.Context) {
 		d.mu.Lock()
 		d.snap.LastPollAt = d.now()
 		d.snap.LastPollError = err.Error()
+		clientName := d.snap.TargetClient
+		if isCertError(err) {
+			d.alertedOutage = true
+		}
 		d.mu.Unlock()
+		if isCertError(err) {
+			d.sendNotification(ctx, notify.Event{
+				Kind:     notify.EventCertMismatch,
+				Severity: "error",
+				Title:    "UniFi TLS certificate verification failed",
+				Message:  fmt.Sprintf("Client %q: %s. Re-run -diagnose and update UNIFI_CERT_SHA256 or UNIFI_CA_CERT_PATH.", clientName, err.Error()),
+				Client:   clientName,
+			})
+		}
 		return
 	}
 
@@ -238,8 +280,11 @@ func (d *Daemon) CheckHealth(ctx context.Context) {
 	}
 
 	var shouldRotate bool
+	var notifyRecovered bool
+	var clientName string
 	var failures int
 	d.mu.Lock()
+	clientName = d.snap.TargetClient
 	d.snap.LastPollAt = now
 	d.snap.LastPollError = ""
 	d.snap.TunnelStatus = status
@@ -258,9 +303,14 @@ func (d *Daemon) CheckHealth(ctx context.Context) {
 	}
 
 	if unhealthyDesc == "" {
-		if d.snap.ConsecutiveFailures > 0 {
+		prevFailures := d.snap.ConsecutiveFailures
+		if prevFailures > 0 {
 			d.logger.Info("VPN tunnel recovered", "client", d.snap.TargetClient, "status", status)
 			d.appendEventLocked("info", fmt.Sprintf("tunnel recovered (%s)", status))
+		}
+		if prevFailures >= d.cfg.FailureThreshold || d.alertedOutage {
+			notifyRecovered = true
+			d.alertedOutage = false
 		}
 		d.snap.ConsecutiveFailures = 0
 	} else {
@@ -282,6 +332,16 @@ func (d *Daemon) CheckHealth(ctx context.Context) {
 		}
 	}
 	d.mu.Unlock()
+
+	if notifyRecovered {
+		d.sendNotification(ctx, notify.Event{
+			Kind:     notify.EventRecovered,
+			Severity: "info",
+			Title:    "WireGuard tunnel recovered",
+			Message:  fmt.Sprintf("Client %q is %s again.", clientName, status),
+			Client:   clientName,
+		})
+	}
 
 	if shouldRotate {
 		if err := d.TriggerRotate(ctx, "health_failure"); err != nil && !errors.Is(err, ErrRotationInProgress) {
@@ -383,8 +443,30 @@ func (d *Daemon) rotateWithCapture(ctx context.Context, reason string, dryRun bo
 		d.mu.Lock()
 		d.snap.LastRotationError = err.Error()
 		d.snap.LastRotationReason = reason
+		clientName := d.snap.TargetClient
+		notifyErr := !dryRun && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded)
+		if notifyErr {
+			d.alertedOutage = true
+		}
 		d.appendEventLocked("error", fmt.Sprintf("rotation failed (%s): %s", reason, err.Error()))
 		d.mu.Unlock()
+		if notifyErr {
+			kind := notify.EventRotationFailed
+			title := "WireGuard rotation failed"
+			msg := fmt.Sprintf("Client %q (%s): %s", clientName, reason, err.Error())
+			if isCertError(err) {
+				kind = notify.EventCertMismatch
+				title = "UniFi TLS certificate verification failed"
+				msg = fmt.Sprintf("Client %q: %s. Re-run -diagnose and update UNIFI_CERT_SHA256 or UNIFI_CA_CERT_PATH.", clientName, err.Error())
+			}
+			d.sendNotification(ctx, notify.Event{
+				Kind:     kind,
+				Severity: "error",
+				Title:    title,
+				Message:  msg,
+				Client:   clientName,
+			})
+		}
 		return err
 	}
 	return nil
@@ -486,6 +568,8 @@ func (d *Daemon) performRotate(ctx context.Context, reason string, dryRun bool, 
 
 		now := d.now()
 		d.mu.Lock()
+		hadOutage := d.alertedOutage
+		d.alertedOutage = false
 		d.snap.LastRotationAt = now
 		d.snap.LastRotationReason = reason
 		d.snap.LastRotationError = ""
@@ -495,6 +579,16 @@ func (d *Daemon) performRotate(ctx context.Context, reason string, dryRun bool, 
 		d.lastRxChangeAt = time.Time{}
 		d.appendEventLocked("info", fmt.Sprintf("rotated to %s (%s, %s)", prov.Server.CN, endpoint, reason))
 		d.mu.Unlock()
+
+		if reason == "health_failure" || hadOutage {
+			d.sendNotification(ctx, notify.Event{
+				Kind:     notify.EventSelfHealed,
+				Severity: "info",
+				Title:    "WireGuard tunnel self-healed",
+				Message:  fmt.Sprintf("Client %q rotated to %s (%s, %s).", assessment.Name, prov.Server.CN, endpoint, reason),
+				Client:   assessment.Name,
+			})
+		}
 
 		select {
 		case d.refreshResetCh <- struct{}{}:
@@ -620,4 +714,37 @@ func resetTimer(t *time.Timer, d time.Duration) {
 		}
 	}
 	t.Reset(d)
+}
+
+func (d *Daemon) sendNotification(ctx context.Context, evt notify.Event) {
+	d.mu.RLock()
+	notifier := d.notifier
+	d.mu.RUnlock()
+	if notifier == nil {
+		return
+	}
+	if evt.Timestamp.IsZero() {
+		evt.Timestamp = d.now().UTC()
+	}
+	nctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if err := notifier.Send(nctx, evt); err != nil {
+		d.logger.Warn("failed to send notification", "kind", evt.Kind, "error", err)
+	}
+}
+
+func isCertError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var (
+		unknownAuth x509.UnknownAuthorityError
+		hostErr     x509.HostnameError
+		invalidErr  x509.CertificateInvalidError
+	)
+	if errors.As(err, &unknownAuth) || errors.As(err, &hostErr) || errors.As(err, &invalidErr) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "certificate") || strings.Contains(msg, "x509")
 }
