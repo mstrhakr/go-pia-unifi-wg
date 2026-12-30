@@ -21,6 +21,8 @@ const (
 	DefaultRefreshInterval     = 18 * time.Hour
 	DefaultRotationCooldown    = 5 * time.Minute
 	DefaultRotateVerifyTimeout = 25 * time.Second
+	DefaultNotifyFormat        = "auto"
+	DefaultNotifyCooldown      = 30 * time.Minute
 	DefaultHTTPTimeout         = 20 * time.Second
 )
 
@@ -57,6 +59,9 @@ type Config struct {
 	RotateVerifyTimeout time.Duration
 	StaleRxThreshold    time.Duration
 	SyncOnStartup       bool
+	NotifyURL           string
+	NotifyFormat        string
+	NotifyCooldown      time.Duration
 	HTTPTimeout         time.Duration
 	DemoMode            bool
 	Missing             []string
@@ -137,6 +142,8 @@ func LoadDaemonFrom(getenv func(string) string, readFile func(string) ([]byte, e
 		standby.RefreshInterval = DefaultRefreshInterval
 		standby.RotationCooldown = DefaultRotationCooldown
 		standby.RotateVerifyTimeout = DefaultRotateVerifyTimeout
+		standby.NotifyFormat = DefaultNotifyFormat
+		standby.NotifyCooldown = DefaultNotifyCooldown
 		standby.HTTPTimeout = DefaultHTTPTimeout
 		return standby, nil
 	}
@@ -246,6 +253,38 @@ func LoadFrom(mode Mode, getenv func(string) string, readFile func(string) ([]by
 			return Config{}, fmt.Errorf("STALE_RX_THRESHOLD must be at least 1m when enabled")
 		}
 		cfg.StaleRxThreshold = d
+	}
+
+	cfg.NotifyURL, err = readSecret(getenv, readFile, "NOTIFY_URL")
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.NotifyURL = strings.TrimSpace(cfg.NotifyURL)
+	if cfg.NotifyURL != "" {
+		u, err := url.Parse(cfg.NotifyURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+			return Config{}, fmt.Errorf("invalid NOTIFY_URL: must be an http:// or https:// URL")
+		}
+	}
+	cfg.NotifyFormat = DefaultNotifyFormat
+	if rawFmt := strings.ToLower(strings.TrimSpace(getenv("NOTIFY_FORMAT"))); rawFmt != "" {
+		switch rawFmt {
+		case "auto", "generic", "discord", "ntfy", "gotify", "pushover":
+			cfg.NotifyFormat = rawFmt
+		default:
+			return Config{}, fmt.Errorf("invalid NOTIFY_FORMAT %q: expected auto, generic, discord, ntfy, gotify, or pushover", rawFmt)
+		}
+	}
+	cfg.NotifyCooldown = DefaultNotifyCooldown
+	if rawCooldown := strings.TrimSpace(getenv("NOTIFY_COOLDOWN")); rawCooldown != "" {
+		d, err := time.ParseDuration(rawCooldown)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid NOTIFY_COOLDOWN: %w", err)
+		}
+		if d < 0 {
+			return Config{}, fmt.Errorf("NOTIFY_COOLDOWN must be >= 0")
+		}
+		cfg.NotifyCooldown = d
 	}
 
 	cfg.FailureThreshold = DefaultFailureThreshold

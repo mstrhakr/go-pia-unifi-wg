@@ -27,6 +27,9 @@ services:
       ROTATE_VERIFY_TIMEOUT: "${ROTATE_VERIFY_TIMEOUT:-25s}"
       STALE_RX_THRESHOLD: "${STALE_RX_THRESHOLD:-0s}"
       SYNC_ON_STARTUP: "${SYNC_ON_STARTUP:-false}"
+      NOTIFY_URL: "${NOTIFY_URL:-}"
+      NOTIFY_FORMAT: "${NOTIFY_FORMAT:-auto}"
+      NOTIFY_COOLDOWN: "${NOTIFY_COOLDOWN:-30m}"
       HTTP_TIMEOUT: "${HTTP_TIMEOUT:-20s}"
     volumes:
       # Optional: mount a pinned UDM Pro PEM certificate or private CA.

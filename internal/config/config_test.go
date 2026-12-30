@@ -120,6 +120,9 @@ func TestLoadValidationErrors(t *testing.T) {
 		{"short verify", func(e map[string]string) { e["ROTATE_VERIFY_TIMEOUT"] = "2s" }, "ROTATE_VERIFY_TIMEOUT"},
 		{"negative verify", func(e map[string]string) { e["ROTATE_VERIFY_TIMEOUT"] = "-1s" }, "ROTATE_VERIFY_TIMEOUT"},
 		{"invalid verify", func(e map[string]string) { e["ROTATE_VERIFY_TIMEOUT"] = "abc" }, "ROTATE_VERIFY_TIMEOUT"},
+		{"bad notify url", func(e map[string]string) { e["NOTIFY_URL"] = "ftp://example.com/hook" }, "NOTIFY_URL"},
+		{"bad notify format", func(e map[string]string) { e["NOTIFY_FORMAT"] = "slack" }, "NOTIFY_FORMAT"},
+		{"negative notify cooldown", func(e map[string]string) { e["NOTIFY_COOLDOWN"] = "-5m" }, "NOTIFY_COOLDOWN"},
 		{"bad fingerprint", func(e map[string]string) { e["UNIFI_CERT_SHA256"] = "abc" }, "UNIFI_CERT_SHA256"},
 		{"missing region", func(e map[string]string) { delete(e, "PIA_REGION") }, "PIA_REGION"},
 	}
@@ -180,5 +183,25 @@ func TestRotateVerifyTimeoutConfig(t *testing.T) {
 	cfg, err = LoadFrom(ModeDaemon, mapEnv(env), mapFiles(nil))
 	if err != nil || cfg.RotateVerifyTimeout != 15*time.Second {
 		t.Fatalf("custom RotateVerifyTimeout = %s, err=%v", cfg.RotateVerifyTimeout, err)
+	}
+}
+
+func TestNotifyConfig(t *testing.T) {
+	env := baseDaemonEnv()
+	cfg, err := LoadFrom(ModeDaemon, mapEnv(env), mapFiles(nil))
+	if err != nil || cfg.NotifyURL != "" || cfg.NotifyFormat != DefaultNotifyFormat || cfg.NotifyCooldown != DefaultNotifyCooldown {
+		t.Fatalf("unexpected notify defaults: url=%q format=%q cooldown=%s err=%v", cfg.NotifyURL, cfg.NotifyFormat, cfg.NotifyCooldown, err)
+	}
+
+	env["NOTIFY_URL_FILE"] = "/run/secrets/notify_url"
+	env["NOTIFY_FORMAT"] = "ntfy"
+	env["NOTIFY_COOLDOWN"] = "0s"
+	files := map[string]string{"/run/secrets/notify_url": "https://ntfy.sh/test-topic\n"}
+	cfg, err = LoadFrom(ModeDaemon, mapEnv(env), mapFiles(files))
+	if err != nil {
+		t.Fatalf("LoadFrom() with NOTIFY_URL_FILE error = %v", err)
+	}
+	if cfg.NotifyURL != "https://ntfy.sh/test-topic" || cfg.NotifyFormat != "ntfy" || cfg.NotifyCooldown != 0 {
+		t.Fatalf("unexpected notify config: url=%q format=%q cooldown=%s", cfg.NotifyURL, cfg.NotifyFormat, cfg.NotifyCooldown)
 	}
 }

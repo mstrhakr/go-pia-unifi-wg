@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/mstrhakr/go-pia-unifi-wg/internal/config"
+	"github.com/mstrhakr/go-pia-unifi-wg/internal/notify"
 	"github.com/mstrhakr/go-pia-unifi-wg/internal/pia"
 	"github.com/mstrhakr/go-pia-unifi-wg/internal/unifi"
 )
@@ -431,5 +432,92 @@ func TestRotateVerifyRespectsCancellation(t *testing.T) {
 	}
 	if fp.calls != 1 {
 		t.Fatalf("expected no retry after cancellation, got pia=%d", fp.calls)
+	}
+}
+
+type fakeNotifier struct {
+	mu     sync.Mutex
+	events []notify.Event
+}
+
+func (n *fakeNotifier) Send(ctx context.Context, evt notify.Event) error {
+	n.mu.Lock()
+	n.events = append(n.events, evt)
+	n.mu.Unlock()
+	return nil
+}
+
+func (n *fakeNotifier) list() []notify.Event {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return append([]notify.Event(nil), n.events...)
+}
+
+func TestWatchdogNotificationsFailureAndSelfHeal(t *testing.T) {
+	fp := &fakePIA{err: errors.New("PIA unreachable")}
+	fu := newFakeUniFi()
+	fn := &fakeNotifier{}
+	d := New(testConfig(), fp, fu, quietLogger())
+	d.SetNotifier(fn)
+
+	if err := d.TriggerRotate(context.Background(), "health_failure"); err == nil {
+		t.Fatal("expected rotation failure")
+	}
+	evts := fn.list()
+	if len(evts) != 1 || evts[0].Kind != notify.EventRotationFailed {
+		t.Fatalf("expected rotation_failed event, got %+v", evts)
+	}
+
+	fp.mu.Lock()
+	fp.err = nil
+	fp.mu.Unlock()
+	if err := d.TriggerRotate(context.Background(), "health_failure"); err != nil {
+		t.Fatalf("expected recovery rotation to succeed: %v", err)
+	}
+	evts = fn.list()
+	if len(evts) != 2 || evts[1].Kind != notify.EventSelfHealed {
+		t.Fatalf("expected self_healed event, got %+v", evts)
+	}
+}
+
+func TestWatchdogNotificationsCertMismatchAndRecovery(t *testing.T) {
+	fp := &fakePIA{}
+	fu := newFakeUniFi()
+	fu.connErr = errors.New("UniFi certificate SHA-256 mismatch")
+	fn := &fakeNotifier{}
+	d := New(testConfig(), fp, fu, quietLogger())
+	d.SetNotifier(fn)
+
+	d.CheckHealth(context.Background())
+	evts := fn.list()
+	if len(evts) != 1 || evts[0].Kind != notify.EventCertMismatch {
+		t.Fatalf("expected cert_mismatch event, got %+v", evts)
+	}
+
+	fu.mu.Lock()
+	fu.connErr = nil
+	fu.conns = []unifi.VPNConnection{{NetworkID: "wg1", Status: "CONNECTED"}}
+	fu.mu.Unlock()
+	d.CheckHealth(context.Background())
+	evts = fn.list()
+	if len(evts) != 2 || evts[1].Kind != notify.EventRecovered {
+		t.Fatalf("expected recovered event, got %+v", evts)
+	}
+}
+
+func TestWatchdogSingleBlipDoesNotNotifyRecovery(t *testing.T) {
+	fp := &fakePIA{}
+	fu := newFakeUniFi()
+	fn := &fakeNotifier{}
+	d := New(testConfig(), fp, fu, quietLogger())
+	d.SetNotifier(fn)
+
+	fu.conns = []unifi.VPNConnection{{NetworkID: "wg1", Status: "CONNECTING"}}
+	d.CheckHealth(context.Background())
+	fu.conns = []unifi.VPNConnection{{NetworkID: "wg1", Status: "CONNECTED"}}
+	d.CheckHealth(context.Background())
+
+	if evts := fn.list(); len(evts) != 0 {
+		t.Fatalf("expected zero notifications for single transient blip, got %+v", evts)
 	}
 }
