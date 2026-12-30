@@ -101,6 +101,20 @@ func TestBuildAndParseConfig(t *testing.T) {
 	if len(parsed.UnknownSections) != 0 {
 		t.Fatalf("unexpected unknown sections: %#v", parsed.UnknownSections)
 	}
+
+	confWithServer := BuildConfigWithServer(kp, peer, "10.0.0.243", "US East", "us-east401.privacy.network")
+	if !strings.Contains(confWithServer, "# Server: us-east401.privacy.network\n") {
+		t.Fatalf("expected # Server: comment in config:\n%s", confWithServer)
+	}
+	parsedWithServer := ParseConfig(confWithServer)
+	if parsedWithServer.Interface["address"] != "10.12.34.56/32" || len(parsedWithServer.Peers) != 1 {
+		t.Fatalf("BuildConfigWithServer produced unparseable config: %#v", parsedWithServer)
+	}
+	for _, bad := range []string{"", "not a hostname", "bad/host"} {
+		if strings.Contains(BuildConfigWithServer(kp, peer, "10.0.0.243", "US East", bad), "# Server:") {
+			t.Fatalf("expected # Server: omitted for invalid server CN %q", bad)
+		}
+	}
 }
 
 func TestParseServerList(t *testing.T) {

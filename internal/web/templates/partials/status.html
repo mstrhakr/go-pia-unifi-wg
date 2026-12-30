@@ -20,7 +20,7 @@
     </div>
     <div>
       <dt>Current Server</dt>
-      <dd id="current-server">{{if .CurrentServerCN}}{{.CurrentServerCN}}{{else}}—{{end}}</dd>
+      <dd id="current-server">{{if .CurrentServerCN}}{{.CurrentServerCN}}{{else if .CurrentRegion}}{{.CurrentRegion}}{{else}}—{{end}}</dd>
     </div>
     <div>
       <dt>Endpoint</dt>

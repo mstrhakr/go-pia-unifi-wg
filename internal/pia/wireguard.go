@@ -94,10 +94,21 @@ func IsHostname(s string) bool {
 
 // BuildConfig renders a single-peer WireGuard configuration file.
 func BuildConfig(keys KeyPair, peer AddKeyResult, dns, regionName string) string {
+	return BuildConfigWithServer(keys, peer, dns, regionName, "")
+}
+
+// BuildConfigWithServer renders a single-peer WireGuard configuration file with an optional
+// # Server: comment recording the PIA server common name for startup state hydration.
+func BuildConfigWithServer(keys KeyPair, peer AddKeyResult, dns, regionName, serverCN string) string {
 	var b strings.Builder
 	if regionName != "" {
 		b.WriteString("# Private Internet Access - ")
 		b.WriteString(strings.ReplaceAll(strings.ReplaceAll(regionName, "\r", ""), "\n", " "))
+		b.WriteByte('\n')
+	}
+	if cn := strings.TrimSpace(serverCN); cn != "" && IsHostname(cn) {
+		b.WriteString("# Server: ")
+		b.WriteString(cn)
 		b.WriteByte('\n')
 	}
 	fmt.Fprintf(&b, `[Interface]

@@ -382,3 +382,77 @@ func TestPatchRowFileAndManualModes(t *testing.T) {
 		t.Fatal("expected refusal for masked preshared key")
 	}
 }
+
+func TestAssessRowHydratesMetadata(t *testing.T) {
+	keys, _ := pia.GenerateKeyPair()
+	srvKeys, _ := pia.GenerateKeyPair()
+	peer := pia.AddKeyResult{
+		PeerIP:     "10.50.60.70",
+		ServerKey:  srvKeys.PublicKey,
+		ServerIP:   "198.51.100.9",
+		ServerPort: 1337,
+	}
+
+	// File mode with # Server: comment.
+	confFull := pia.BuildConfigWithServer(keys, peer, "10.0.0.243", "CA Toronto", "ca-toronto401.privacy.network")
+	fileRow := map[string]any{
+		"_id":                                 "id-full",
+		"name":                                "PIA File",
+		"purpose":                             "vpn-client",
+		"vpn_type":                            "wireguard-client",
+		"wireguard_client_mode":               "file",
+		"wireguard_client_configuration_file": confFull,
+		"ip_subnet":                           "10.99.99.99/32",
+		"enabled":                             true,
+	}
+	aFull, err := AssessRow(fileRow)
+	if err != nil {
+		t.Fatalf("AssessRow(file full) error = %v", err)
+	}
+	if aFull.CurrentRegion != "CA Toronto" || aFull.CurrentServerCN != "ca-toronto401.privacy.network" || aFull.CurrentEndpoint != "198.51.100.9:1337" || aFull.CurrentPeerIP != "10.50.60.70" {
+		t.Fatalf("unexpected hydrated file assessment: %+v", aFull)
+	}
+
+	// File mode without # Server:, with ip_subnet fallback and malformed server/endpoint ignored.
+	confLegacy := "# Private Internet Access - US East\n# Server: invalid host!\n[Interface]\nPrivateKey = " + keys.PrivateKey + "\n[Peer]\nPublicKey = " + srvKeys.PublicKey + "\nEndpoint = not-an-endpoint\n"
+	legacyRow := map[string]any{
+		"_id":                                 "id-legacy",
+		"name":                                "PIA Legacy",
+		"purpose":                             "vpn-client",
+		"vpn_type":                            "wireguard-client",
+		"wireguard_client_mode":               "file",
+		"wireguard_client_configuration_file": confLegacy,
+		"ip_subnet":                           "10.22.33.44/32",
+		"enabled":                             true,
+	}
+	aLegacy, err := AssessRow(legacyRow)
+	if err != nil {
+		t.Fatalf("AssessRow(file legacy) error = %v", err)
+	}
+	if aLegacy.CurrentRegion != "US East" || aLegacy.CurrentServerCN != "" || aLegacy.CurrentEndpoint != "" || aLegacy.CurrentPeerIP != "10.22.33.44" {
+		t.Fatalf("unexpected hydrated legacy assessment: %+v", aLegacy)
+	}
+
+	// Manual mode with json.Number and float64 ports.
+	for _, portVal := range []any{json.Number("1338"), float64(1338)} {
+		manualRow := map[string]any{
+			"_id":                              "id-manual",
+			"name":                             "PIA Manual",
+			"purpose":                          "vpn-client",
+			"vpn_type":                         "wireguard-client",
+			"wireguard_client_mode":            "manual",
+			"x_wireguard_private_key":          keys.PrivateKey,
+			"wireguard_client_peer_public_key": srvKeys.PublicKey,
+			"wireguard_client_peer_ip":         "203.0.113.5",
+			"wireguard_client_peer_port":       portVal,
+			"ip_subnet":                        "10.77.88.99/32",
+		}
+		aManual, err := AssessRow(manualRow)
+		if err != nil {
+			t.Fatalf("AssessRow(manual %T) error = %v", portVal, err)
+		}
+		if aManual.CurrentEndpoint != "203.0.113.5:1338" || aManual.CurrentPeerIP != "10.77.88.99" {
+			t.Fatalf("unexpected manual assessment (%T): %+v", portVal, aManual)
+		}
+	}
+}
