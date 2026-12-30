@@ -114,7 +114,7 @@ test('setup wizard completes full htmx flow, redacts exports, persists 0600, and
 
     // Persist & activate -> redirects to live CONNECTED dashboard.
     await page.getByRole('button', { name: 'Save & Start Watchdog' }).click();
-    await expect(page.getByRole('status')).toHaveText('CONNECTED');
+    await expect(page.locator('#status-panel').getByRole('status')).toHaveText('CONNECTED');
     expect(await (await page.request.get(`${srv.baseURL}/healthz`)).json()).toMatchObject({
       status: 'ok',
       configured: true,

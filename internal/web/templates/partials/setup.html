@@ -149,7 +149,7 @@
   {{end}}
 
   {{if .ClientCreated}}
-  <p class="notice" role="status" aria-live="polite">Reminder: attach any desired <strong>Policy-Based Routes</strong> to <strong>{{.UniFiVPNClient}}</strong> under <em>UniFi Network &rarr; Settings &rarr; Routing &rarr; Policy-Based Routes</em> so device traffic uses the tunnel.</p>
+  <p class="notice-inline">Reminder: attach any desired <strong>Policy-Based Routes</strong> to <strong>{{.UniFiVPNClient}}</strong> under <em>UniFi Network &rarr; Settings &rarr; Routing &rarr; Policy-Based Routes</em> so device traffic uses the tunnel.</p>
   {{end}}
 
   {{if .CanCreateClient}}
