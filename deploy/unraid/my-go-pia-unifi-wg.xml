@@ -1,0 +1,48 @@
+<?xml version="1.0"?>
+<Container version="2">
+  <Name>go-pia-unifi-wg</Name>
+  <Repository>ghcr.io/mstrhakr/go-pia-unifi-wg:latest</Repository>
+  <Registry>https://ghcr.io/mstrhakr/go-pia-unifi-wg</Registry>
+  <Network>bridge</Network>
+  <MyIP/>
+  <Shell>sh</Shell>
+  <Privileged>false</Privileged>
+  <Support>https://github.com/mstrhakr/go-pia-unifi-wg/issues</Support>
+  <Project>https://github.com/mstrhakr/go-pia-unifi-wg</Project>
+  <Overview>Lightweight pure-Go daemon (FROM scratch) that provisions Private Internet Access (PIA) WireGuard credentials, updates a UniFi UDM Pro / UniFi OS WireGuard VPN Client over the local API, monitors tunnel health, rotates keys before PIA's 24h expiry, and sends optional webhook notifications. Keep on your normal LAN network so a VPN kill-switch never isolates it.</Overview>
+  <Category>Network:VPN Tools:</Category>
+  <WebUI>http://[IP]:[PORT:8080]/</WebUI>
+  <TemplateURL>https://raw.githubusercontent.com/mstrhakr/go-pia-unifi-wg/main/deploy/unraid/my-go-pia-unifi-wg.xml</TemplateURL>
+  <Icon/>
+  <ExtraParams>--read-only --cap-drop=ALL --security-opt=no-new-privileges:true</ExtraParams>
+  <PostArgs/>
+  <CPUset/>
+  <DonateText/>
+  <DonateLink/>
+  <Requires/>
+  <Config Name="WebUI Port" Target="8080" Default="8080" Mode="tcp" Description="HTTP port for the status dashboard and /healthz endpoint." Type="Port" Display="always" Required="true" Mask="false">8080</Config>
+  <Config Name="PIA Username" Target="PIA_USERNAME" Default="" Mode="" Description="Private Internet Access username (starts with p)." Type="Variable" Display="always" Required="true" Mask="false"/>
+  <Config Name="PIA Password" Target="PIA_PASSWORD" Default="" Mode="" Description="Private Internet Access password." Type="Variable" Display="always" Required="true" Mask="true"/>
+  <Config Name="PIA Region(s)" Target="PIA_REGION" Default="us_east" Mode="" Description="Comma-separated priority list of PIA WireGuard region IDs (run container with -list-regions to view IDs)." Type="Variable" Display="always" Required="true" Mask="false">us_east</Config>
+  <Config Name="UniFi URL" Target="UNIFI_URL" Default="https://192.168.1.1" Mode="" Description="UniFi OS console HTTPS origin (no trailing slash or path)." Type="Variable" Display="always" Required="true" Mask="false">https://192.168.1.1</Config>
+  <Config Name="UniFi Local API Key" Target="UNIFI_API_KEY" Default="" Mode="" Description="Local API key from Settings -&gt; Control Plane -&gt; Integrations (NOT a unifi.ui.com Site Manager key)." Type="Variable" Display="always" Required="true" Mask="true"/>
+  <Config Name="UniFi VPN Client" Target="UNIFI_VPN_CLIENT" Default="PIA WireGuard" Mode="" Description="Exact name or _id of the target WireGuard VPN Client in UniFi." Type="Variable" Display="always" Required="true" Mask="false">PIA WireGuard</Config>
+  <Config Name="UniFi Cert SHA-256" Target="UNIFI_CERT_SHA256" Default="" Mode="" Description="Pinned leaf TLS certificate SHA-256 fingerprint from running -diagnose." Type="Variable" Display="always" Required="false" Mask="false"/>
+  <Config Name="Certs Directory (Optional)" Target="/certs" Default="" Mode="ro" Description="Optional read-only directory containing a pinned UDM Pro PEM certificate or private CA." Type="Path" Display="advanced" Required="false" Mask="false"/>
+  <Config Name="UniFi CA Cert Path" Target="UNIFI_CA_CERT_PATH" Default="" Mode="" Description="Path inside container to a pinned PEM cert or private CA (e.g. /certs/unifi.pem)." Type="Variable" Display="advanced" Required="false" Mask="false"/>
+  <Config Name="UniFi Site" Target="UNIFI_SITE" Default="default" Mode="" Description="UniFi Network site identifier." Type="Variable" Display="advanced" Required="false" Mask="false">default</Config>
+  <Config Name="UniFi Self-Hosted" Target="UNIFI_SELF_HOSTED" Default="false" Mode="" Description="Set true for standalone self-hosted Network controllers (omits /proxy/network)." Type="Variable" Display="advanced" Required="false" Mask="false">false</Config>
+  <Config Name="PIA DNS Override" Target="PIA_DNS" Default="" Mode="" Description="Optional IPv4 DNS override. Leave blank to preserve existing DNS in file-mode rows (default 10.0.0.243 on new configs)." Type="Variable" Display="advanced" Required="false" Mask="false"/>
+  <Config Name="Health Interval" Target="HEALTH_INTERVAL" Default="2m" Mode="" Description="How often to poll UniFi VPN status (min 15s)." Type="Variable" Display="advanced" Required="false" Mask="false">2m</Config>
+  <Config Name="Failure Threshold" Target="FAILURE_THRESHOLD" Default="3" Mode="" Description="Consecutive failed health checks before self-heal rotation." Type="Variable" Display="advanced" Required="false" Mask="false">3</Config>
+  <Config Name="Refresh Interval" Target="REFRESH_INTERVAL" Default="18h" Mode="" Description="Proactive rotation interval before PIA's ~24h token expiry (min 1h)." Type="Variable" Display="advanced" Required="false" Mask="false">18h</Config>
+  <Config Name="Rotation Cooldown" Target="ROTATION_COOLDOWN" Default="5m" Mode="" Description="Minimum wait between rotation attempts (min 10s)." Type="Variable" Display="advanced" Required="false" Mask="false">5m</Config>
+  <Config Name="Rotate Verify Timeout" Target="ROTATE_VERIFY_TIMEOUT" Default="25s" Mode="" Description="Post-rotation handshake verification window before failing over (0s disables, min 5s)." Type="Variable" Display="advanced" Required="false" Mask="false">25s</Config>
+  <Config Name="Stale RX Threshold" Target="STALE_RX_THRESHOLD" Default="0s" Mode="" Description="Optional zombie check when firmware reports rx_bytes (0s disables, min 1m)." Type="Variable" Display="advanced" Required="false" Mask="false">0s</Config>
+  <Config Name="Sync On Startup" Target="SYNC_ON_STARTUP" Default="false" Mode="" Description="Trigger an immediate rotation when the container starts." Type="Variable" Display="advanced" Required="false" Mask="false">false</Config>
+  <Config Name="Notify Webhook URL" Target="NOTIFY_URL" Default="" Mode="" Description="Optional webhook URL (ntfy, Discord, Gotify, Pushover, or generic JSON) for failure, cert mismatch, and recovery alerts." Type="Variable" Display="advanced" Required="false" Mask="true"/>
+  <Config Name="Notify Format" Target="NOTIFY_FORMAT" Default="auto" Mode="" Description="Webhook payload format: auto, generic, discord, ntfy, gotify, or pushover." Type="Variable" Display="advanced" Required="false" Mask="false">auto</Config>
+  <Config Name="Notify Cooldown" Target="NOTIFY_COOLDOWN" Default="30m" Mode="" Description="Minimum interval between duplicate failure alerts (0s disables deduplication)." Type="Variable" Display="advanced" Required="false" Mask="false">30m</Config>
+  <Config Name="HTTP Timeout" Target="HTTP_TIMEOUT" Default="20s" Mode="" Description="HTTP client timeout for PIA, UniFi, and webhook requests (min 5s)." Type="Variable" Display="advanced" Required="false" Mask="false">20s</Config>
+  <Config Name="Log Level" Target="APP_LOG_LEVEL" Default="info" Mode="" Description="JSON log level: debug, info, warn, or error." Type="Variable" Display="advanced" Required="false" Mask="false">info</Config>
+</Container>
