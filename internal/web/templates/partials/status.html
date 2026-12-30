@@ -61,6 +61,15 @@
   <p class="alert">Last rotation error: {{.LastRotationError}}</p>
   {{end}}
 
+  {{if and .TargetMissing .CanCreateClient}}
+  <div class="subcard" aria-label="Missing WireGuard client recovery">
+    <p class="muted">No WireGuard VPN client matching <strong>{{.TargetClient}}</strong> was found on UniFi. You can create a new <code>file</code>-mode client directly with live PIA credentials, then attach <strong>Policy-Based Routes</strong> in UniFi Network.</p>
+    <form method="post" action="/actions/create-client" hx-post="/actions/create-client" hx-target="#status-panel" hx-swap="innerHTML" hx-disabled-elt="find button">
+      <button type="submit"{{if .Rotating}} disabled{{end}}>Create WireGuard Client on UniFi</button>
+    </form>
+  </div>
+  {{end}}
+
   <form method="post" action="/actions/rotate" hx-post="/actions/rotate" hx-target="#status-panel" hx-swap="innerHTML" hx-disabled-elt="find button">
     <button type="submit"{{if or .Rotating .DisableRotate}} disabled{{end}}>{{if .Rotating}}Rotating…{{else}}Rotate Now{{end}}</button>
   </form>

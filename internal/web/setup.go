@@ -14,6 +14,7 @@ import (
 	"sync"
 
 	"github.com/mstrhakr/go-pia-unifi-wg/internal/config"
+	"github.com/mstrhakr/go-pia-unifi-wg/internal/unifi"
 )
 
 // CertSummary holds non-secret certificate metadata displayed for explicit user confirmation.
@@ -52,15 +53,37 @@ type RegionOption struct {
 	ServerCount int
 }
 
+// CreateClientOptions carries validated in-session credentials for creating a UniFi WireGuard client.
+type CreateClientOptions struct {
+	ClientName      string
+	UniFiURL        string
+	UniFiSite       string
+	UniFiSelfHosted bool
+	UniFiCertSHA256 string
+	UniFiAPIKey     string
+	PIAUsername     string
+	PIAPassword     string
+	PIARegions      []string
+	PIADNS          string
+}
+
+// CreateClientResult summarizes a newly created WireGuard client without exposing secrets.
+type CreateClientResult struct {
+	Client   UniFiClientOption
+	ServerCN string
+	Endpoint string
+}
+
 // SetupBackend connects the Setup Wizard UI to real (or demo) probes, verifiers, and config storage.
 type SetupBackend struct {
-	ConfigPath      string
-	IsConfigured    func() bool
-	CanPersist      func() bool
-	ProbeCert       func(ctx context.Context, rawURL string) (*CertSummary, error)
-	VerifyUniFi     func(ctx context.Context, rawURL, site string, selfHosted bool, certSHA256, apiKey string) (*UniFiVerifyResult, error)
-	VerifyPIA       func(ctx context.Context, username, password string) ([]RegionOption, error)
-	SaveAndActivate func(ctx context.Context, sc config.SavedConfig) error
+	ConfigPath        string
+	IsConfigured      func() bool
+	CanPersist        func() bool
+	ProbeCert         func(ctx context.Context, rawURL string) (*CertSummary, error)
+	VerifyUniFi       func(ctx context.Context, rawURL, site string, selfHosted bool, certSHA256, apiKey string) (*UniFiVerifyResult, error)
+	VerifyPIA         func(ctx context.Context, username, password string) ([]RegionOption, error)
+	CreateUniFiClient func(ctx context.Context, opts CreateClientOptions) (*CreateClientResult, error)
+	SaveAndActivate   func(ctx context.Context, sc config.SavedConfig) error
 }
 
 // setupSession holds in-progress wizard state in memory until persisted or locked.
@@ -92,6 +115,7 @@ type setupSession struct {
 
 	// Step 3: Client, Notify & Export
 	unifiVPNClient string
+	clientCreated  bool
 	notifyURL      string
 	notifyFormat   string
 	exportEnv      string
@@ -150,12 +174,14 @@ type setupView struct {
 	SelectedCount  int
 	PIADNS         string
 
-	UniFiVPNClient string
-	HasNotifyURL   bool
-	NotifyFormat   string
-	ExportEnv      string
-	ExportCompose  string
-	HasExport      bool
+	UniFiVPNClient  string
+	CanCreateClient bool
+	ClientCreated   bool
+	HasNotifyURL    bool
+	NotifyFormat    string
+	ExportEnv       string
+	ExportCompose   string
+	HasExport       bool
 
 	Notice string
 	Error  string
@@ -177,6 +203,7 @@ func (s *setupSession) viewLocked(backend *SetupBackend) setupView {
 	}
 
 	canPersist := backend != nil && backend.CanPersist != nil && backend.CanPersist()
+	canCreateClient := backend != nil && backend.CreateUniFiClient != nil
 	configPath := config.DefaultConfigPath
 	if backend != nil && backend.ConfigPath != "" {
 		configPath = backend.ConfigPath
@@ -220,6 +247,8 @@ func (s *setupSession) viewLocked(backend *SetupBackend) setupView {
 		SelectedCount:   len(s.selected),
 		PIADNS:          s.piaDNS,
 		UniFiVPNClient:  s.unifiVPNClient,
+		CanCreateClient: canCreateClient,
+		ClientCreated:   s.clientCreated,
 		HasNotifyURL:    s.notifyURL != "",
 		NotifyFormat:    s.notifyFormat,
 		ExportEnv:       s.exportEnv,
@@ -683,6 +712,64 @@ func registerSetupRoutes(mux *http.ServeMux, pages *template.Template, setup *Se
 			session.mu.Unlock()
 			renderSetup(w, r)
 		}
+	}))
+
+	mux.HandleFunc("POST /setup/unifi/create-client", guardSetup(func(w http.ResponseWriter, r *http.Request) {
+		name, err := unifi.ValidateClientName(r.FormValue("new_client_name"))
+		if err != nil {
+			session.mu.Lock()
+			session.notice = ""
+			session.errMsg = "Invalid VPN client name: " + err.Error()
+			session.mu.Unlock()
+			renderSetup(w, r)
+			return
+		}
+
+		session.mu.Lock()
+		session.notice = ""
+		if !session.unifiVerified || !session.piaVerified || len(session.selected) == 0 {
+			session.errMsg = "Complete Steps 1 and 2 before creating a UniFi WireGuard client."
+			session.mu.Unlock()
+			renderSetup(w, r)
+			return
+		}
+		opts := CreateClientOptions{
+			ClientName:      name,
+			UniFiURL:        session.unifiURL,
+			UniFiSite:       session.unifiSite,
+			UniFiSelfHosted: session.unifiSelfHosted,
+			UniFiCertSHA256: session.certSHA256,
+			UniFiAPIKey:     session.unifiAPIKey,
+			PIAUsername:     session.piaUsername,
+			PIAPassword:     session.piaPassword,
+			PIARegions:      session.selectedListLocked(),
+			PIADNS:          session.piaDNS,
+		}
+		session.mu.Unlock()
+
+		if setup.CreateUniFiClient == nil {
+			session.mu.Lock()
+			session.errMsg = "Creating a UniFi WireGuard client is unavailable."
+			session.mu.Unlock()
+			renderSetup(w, r)
+			return
+		}
+
+		res, err := setup.CreateUniFiClient(r.Context(), opts)
+		session.mu.Lock()
+		if err != nil {
+			session.errMsg = "Failed to create UniFi WireGuard client: " + err.Error()
+		} else {
+			session.unifiClients = append(session.unifiClients, res.Client)
+			session.unifiVPNClient = res.Client.Name
+			session.clientCreated = true
+			session.errMsg = ""
+			session.notice = fmt.Sprintf("Created WireGuard client %q (%s) connected to %s (%s). Remember to attach Policy-Based Routes in UniFi Network.",
+				res.Client.Name, res.Client.ID, res.ServerCN, res.Endpoint)
+			session.step = 3
+		}
+		session.mu.Unlock()
+		renderSetup(w, r)
 	}))
 }
 

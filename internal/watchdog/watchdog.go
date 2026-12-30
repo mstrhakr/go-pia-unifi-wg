@@ -34,6 +34,7 @@ type PIAClient interface {
 type UniFiClient interface {
 	ListNetworks(ctx context.Context) ([]map[string]any, error)
 	UpdateNetwork(ctx context.Context, id string, entry map[string]any) (map[string]any, error)
+	CreateNetwork(ctx context.Context, entry map[string]any) (map[string]any, error)
 	VPNConnections(ctx context.Context) ([]unifi.VPNConnection, error)
 }
 
@@ -54,6 +55,7 @@ type Snapshot struct {
 	TargetClient        string
 	TargetID            string
 	TargetMode          string
+	TargetMissing       bool
 	Regions             []string
 	TunnelStatus        string
 	TunnelNotes         []string
@@ -194,25 +196,38 @@ func (d *Daemon) Run(ctx context.Context) {
 // CheckHealth polls UniFi VPN client status and triggers rotation after FailureThreshold consecutive failures.
 func (d *Daemon) CheckHealth(ctx context.Context) {
 	if err := d.ensureTargetResolved(ctx); err != nil {
-		d.logger.Warn("failed to resolve UniFi VPN client", "error", err)
-		d.mu.Lock()
-		d.snap.LastPollAt = d.now()
-		d.snap.LastPollError = err.Error()
-		clientName := d.snap.TargetClient
-		if isCertError(err) {
-			d.alertedOutage = true
+		if errors.Is(err, unifi.ErrClientNotFound) && d.cfg.UniFiAutoCreateClient {
+			if _, cErr := d.CreateClient(ctx, "auto_create", false); cErr != nil {
+				d.logger.Warn("auto-create of UniFi VPN client failed", "error", cErr)
+				d.mu.Lock()
+				d.snap.LastPollAt = d.now()
+				d.snap.LastPollError = cErr.Error()
+				d.snap.TargetMissing = true
+				d.mu.Unlock()
+				return
+			}
+		} else {
+			d.logger.Warn("failed to resolve UniFi VPN client", "error", err)
+			d.mu.Lock()
+			d.snap.LastPollAt = d.now()
+			d.snap.LastPollError = err.Error()
+			d.snap.TargetMissing = errors.Is(err, unifi.ErrClientNotFound)
+			clientName := d.snap.TargetClient
+			if isCertError(err) {
+				d.alertedOutage = true
+			}
+			d.mu.Unlock()
+			if isCertError(err) {
+				d.sendNotification(ctx, notify.Event{
+					Kind:     notify.EventCertMismatch,
+					Severity: "error",
+					Title:    "UniFi TLS certificate verification failed",
+					Message:  fmt.Sprintf("Client %q: %s. Re-run -diagnose and update UNIFI_CERT_SHA256 or UNIFI_CA_CERT_PATH.", clientName, err.Error()),
+					Client:   clientName,
+				})
+			}
+			return
 		}
-		d.mu.Unlock()
-		if isCertError(err) {
-			d.sendNotification(ctx, notify.Event{
-				Kind:     notify.EventCertMismatch,
-				Severity: "error",
-				Title:    "UniFi TLS certificate verification failed",
-				Message:  fmt.Sprintf("Client %q: %s. Re-run -diagnose and update UNIFI_CERT_SHA256 or UNIFI_CA_CERT_PATH.", clientName, err.Error()),
-				Client:   clientName,
-			})
-		}
-		return
 	}
 
 	conns, err := d.unifi.VPNConnections(ctx)
@@ -385,6 +400,7 @@ func (d *Daemon) ensureTargetResolved(ctx context.Context) error {
 	d.snap.TargetID = assessment.ID
 	d.snap.TargetClient = assessment.Name
 	d.snap.TargetMode = assessment.Mode
+	d.snap.TargetMissing = false
 	if d.snap.CurrentServerCN == "" && assessment.CurrentServerCN != "" {
 		d.snap.CurrentServerCN = assessment.CurrentServerCN
 	}
@@ -399,6 +415,143 @@ func (d *Daemon) ensureTargetResolved(ctx context.Context) error {
 	}
 	d.mu.Unlock()
 	return nil
+}
+
+// CreateClient provisions live PIA credentials and creates a new file-mode WireGuard
+// VPN client on UniFi when none matching cfg.UniFiVPNClient exists yet.
+func (d *Daemon) CreateClient(ctx context.Context, reason string, dryRun bool) (unifi.RowAssessment, error) {
+	if !d.rotateMu.TryLock() {
+		return unifi.RowAssessment{}, ErrRotationInProgress
+	}
+	defer d.rotateMu.Unlock()
+
+	now := d.now()
+	d.mu.Lock()
+	d.snap.Rotating = true
+	d.lastRotationAttempt = now
+	d.mu.Unlock()
+	defer func() {
+		d.mu.Lock()
+		d.snap.Rotating = false
+		d.mu.Unlock()
+	}()
+
+	assessment, err := d.createClientUnlocked(ctx, reason, dryRun)
+	if err != nil {
+		d.mu.Lock()
+		d.snap.LastRotationError = err.Error()
+		d.snap.LastRotationReason = reason
+		d.appendEventLocked("error", fmt.Sprintf("client creation failed (%s): %s", reason, err.Error()))
+		d.mu.Unlock()
+		return unifi.RowAssessment{}, err
+	}
+	return assessment, nil
+}
+
+func (d *Daemon) createClientUnlocked(ctx context.Context, reason string, dryRun bool) (unifi.RowAssessment, error) {
+	networks, err := d.unifi.ListNetworks(ctx)
+	if err != nil {
+		return unifi.RowAssessment{}, fmt.Errorf("list UniFi networks: %w", err)
+	}
+	if existing, err := unifi.FindWireGuardClient(networks, d.cfg.UniFiVPNClient); err == nil {
+		a, aErr := unifi.AssessRow(existing)
+		if aErr != nil {
+			return unifi.RowAssessment{}, fmt.Errorf("WireGuard VPN client %q already exists (%v)", d.cfg.UniFiVPNClient, aErr)
+		}
+		return a, fmt.Errorf("WireGuard VPN client %q already exists (id=%s)", a.Name, a.ID)
+	} else if !errors.Is(err, unifi.ErrClientNotFound) {
+		return unifi.RowAssessment{}, err
+	}
+
+	name, err := unifi.ValidateClientName(d.cfg.UniFiVPNClient)
+	if err != nil {
+		return unifi.RowAssessment{}, err
+	}
+
+	dns := d.cfg.PIADNS
+	if dns == "" {
+		dns = config.DefaultPIADNS
+	}
+	prov, err := d.pia.Provision(ctx, d.cfg.PIAUsername, d.cfg.PIAPassword, d.cfg.PIARegions)
+	if err != nil {
+		return unifi.RowAssessment{}, fmt.Errorf("provision PIA WireGuard: %w", err)
+	}
+	conf := pia.BuildConfigWithServer(prov.Keys, prov.Peer, dns, prov.Region.Name, prov.Server.CN)
+	fileName := pia.ConfigFileName(prov.Region.ID)
+	payload, err := unifi.NewFileModeWireGuardClient(name, conf, fileName, prov.Peer.PeerIP)
+	if err != nil {
+		return unifi.RowAssessment{}, err
+	}
+	endpoint := fmt.Sprintf("%s:%d", prov.Peer.ServerIP, prov.Peer.ServerPort)
+
+	if dryRun {
+		d.logger.Info("dry run complete; UniFi client not created",
+			"client", name,
+			"mode", "file",
+			"region", prov.Region.ID,
+			"server", prov.Server.CN,
+			"endpoint", endpoint)
+		d.recordEvent("info", fmt.Sprintf("dry run would create WireGuard client %q (%s, %s)", name, prov.Server.CN, endpoint))
+		return unifi.RowAssessment{
+			Name:            name,
+			Mode:            "file",
+			Enabled:         true,
+			ExistingDNS:     dns,
+			CurrentServerCN: prov.Server.CN,
+			CurrentEndpoint: endpoint,
+			CurrentPeerIP:   prov.Peer.PeerIP,
+			CurrentRegion:   prov.Region.ID,
+		}, nil
+	}
+
+	created, err := d.unifi.CreateNetwork(ctx, payload)
+	if err != nil {
+		return unifi.RowAssessment{}, fmt.Errorf("create UniFi VPN client: %w", err)
+	}
+	if err := unifi.VerifyEcho(payload, created); err != nil {
+		return unifi.RowAssessment{}, err
+	}
+	assessment, err := unifi.AssessRow(created)
+	if err != nil {
+		return unifi.RowAssessment{}, fmt.Errorf("assess created UniFi VPN client: %w", err)
+	}
+
+	now := d.now()
+	d.mu.Lock()
+	d.snap.TargetID = assessment.ID
+	d.snap.TargetClient = assessment.Name
+	d.snap.TargetMode = assessment.Mode
+	d.snap.TargetMissing = false
+	d.snap.CurrentServerCN = prov.Server.CN
+	d.snap.CurrentEndpoint = endpoint
+	d.snap.CurrentPeerIP = prov.Peer.PeerIP
+	d.snap.CurrentRegion = prov.Region.ID
+	d.snap.LastRotationAt = now
+	d.snap.LastRotationReason = reason
+	d.snap.LastRotationError = ""
+	d.snap.LastPollError = ""
+	d.snap.ConsecutiveFailures = 0
+	d.snap.NextRefreshAt = now.Add(d.cfg.RefreshInterval)
+	d.lastRxBytes = nil
+	d.lastRxChangeAt = time.Time{}
+	d.appendEventLocked("info", fmt.Sprintf("Created WireGuard client %q (%s) on %s; attach Policy-Based Routes in UniFi Network to route traffic.",
+		assessment.Name, assessment.ID, prov.Server.CN))
+	d.mu.Unlock()
+
+	select {
+	case d.refreshResetCh <- struct{}{}:
+	default:
+	}
+
+	d.logger.Info("WireGuard VPN client created on UniFi",
+		"client", assessment.Name,
+		"id", assessment.ID,
+		"mode", assessment.Mode,
+		"region", prov.Region.ID,
+		"server", prov.Server.CN,
+		"endpoint", endpoint,
+		"peer_ip", prov.Peer.PeerIP)
+	return assessment, nil
 }
 
 // TriggerRotate runs a single full PIA provision + UniFi update cycle.
@@ -491,6 +644,16 @@ func (d *Daemon) performRotate(ctx context.Context, reason string, dryRun bool, 
 		}
 		entry, err := unifi.FindWireGuardClient(networks, d.cfg.UniFiVPNClient)
 		if err != nil {
+			if errors.Is(err, unifi.ErrClientNotFound) && d.cfg.UniFiAutoCreateClient {
+				created, cErr := d.createClientUnlocked(ctx, reason, dryRun)
+				if cErr != nil {
+					return cErr
+				}
+				if outChanges != nil {
+					*outChanges = []string{fmt.Sprintf("create wireguard-client %q (mode=file, region=%s, endpoint=%s)", created.Name, created.CurrentRegion, created.CurrentEndpoint)}
+				}
+				return nil
+			}
 			return err
 		}
 		assessment, err := unifi.AssessRow(entry)

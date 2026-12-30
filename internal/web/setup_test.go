@@ -284,3 +284,105 @@ func TestSetupWizardCSRFAndReadOnlyMode(t *testing.T) {
 		t.Fatalf("expected read-only message, got %s", roRec.Body.String())
 	}
 }
+
+func TestSetupWizardCreateClientAndDashboardAction(t *testing.T) {
+	configured := false
+	var gotCreateOpts CreateClientOptions
+	backend := &SetupBackend{
+		ConfigPath:   "/config/config.json",
+		IsConfigured: func() bool { return configured },
+		CanPersist:   func() bool { return true },
+		ProbeCert:    func(ctx context.Context, rawURL string) (*CertSummary, error) { return &CertSummary{SHA256: "AA"}, nil },
+		VerifyUniFi: func(ctx context.Context, rawURL, site string, selfHosted bool, certSHA256, apiKey string) (*UniFiVerifyResult, error) {
+			return &UniFiVerifyResult{ApplicationVersion: "9.2"}, nil
+		},
+		VerifyPIA: func(ctx context.Context, username, password string) ([]RegionOption, error) {
+			return []RegionOption{{ID: "us_east", Name: "US East"}}, nil
+		},
+		CreateUniFiClient: func(ctx context.Context, opts CreateClientOptions) (*CreateClientResult, error) {
+			gotCreateOpts = opts
+			return &CreateClientResult{
+				Client:   UniFiClientOption{ID: "wg-new-1", Name: opts.ClientName, Mode: "file", Enabled: true},
+				ServerCN: "us-east401.privacy.network",
+				Endpoint: "198.51.100.1:1337",
+			}, nil
+		},
+		SaveAndActivate: func(ctx context.Context, sc config.SavedConfig) error {
+			configured = true
+			return nil
+		},
+	}
+
+	h := HandlerWithOptions(HandlerOptions{
+		State: func() watchdog.Snapshot {
+			s := sampleSnapshot()
+			s.TargetMissing = true
+			return s
+		},
+		CreateClient: func(ctx context.Context) error { return nil },
+		Setup:        backend,
+	})
+
+	// Cross-origin create-client must return 403.
+	bad := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/setup/unifi/create-client", nil)
+	bad.Host = "127.0.0.1:8080"
+	bad.Header.Set("Origin", "https://evil.example")
+	badRec := httptest.NewRecorder()
+	h.ServeHTTP(badRec, bad)
+	if badRec.Code != http.StatusForbidden {
+		t.Fatalf("cross-origin create-client status = %d, want 403", badRec.Code)
+	}
+
+	// Complete Steps 1 & 2.
+	postForm(h, "/setup/unifi/verify", url.Values{"unifi_url": {"https://192.168.1.1"}, "unifi_api_key": {"super-secret-unifi-key"}}, true)
+	postForm(h, "/setup/pia/verify", url.Values{"pia_username": {"p1"}, "pia_password": {"super-secret-pia-pass"}}, true)
+	postForm(h, "/setup/pia/select", url.Values{"pia_regions": {"us_east"}}, true)
+
+	// Create client via htmx.
+	createRec := postForm(h, "/setup/unifi/create-client", url.Values{"new_client_name": {"PIA Fresh"}}, true)
+	if createRec.Code != http.StatusOK {
+		t.Fatalf("create-client status = %d, body=%s", createRec.Code, createRec.Body.String())
+	}
+	body := createRec.Body.String()
+	if gotCreateOpts.ClientName != "PIA Fresh" || gotCreateOpts.UniFiAPIKey != "super-secret-unifi-key" || gotCreateOpts.PIAPassword != "super-secret-pia-pass" {
+		t.Fatalf("unexpected CreateClientOptions: name=%q", gotCreateOpts.ClientName)
+	}
+	if !strings.Contains(body, "Policy-Based Routes") || !strings.Contains(body, "PIA Fresh") {
+		t.Fatalf("expected Policy-Based Routes reminder and client name in %s", body)
+	}
+	if strings.Contains(body, "super-secret-unifi-key") || strings.Contains(body, "super-secret-pia-pass") {
+		t.Fatalf("response leaked secret")
+	}
+
+	// No-JS POST returns 303.
+	noJS := postForm(h, "/setup/unifi/create-client", url.Values{"new_client_name": {"PIA NoJS"}}, false)
+	if noJS.Code != http.StatusSeeOther {
+		t.Fatalf("no-JS create-client status = %d, want 303", noJS.Code)
+	}
+
+	// Persist and confirm /setup/unifi/create-client locks to 404.
+	postForm(h, "/setup/complete", url.Values{"unifi_vpn_client": {"PIA Fresh"}, "action": {"persist"}}, true)
+	locked := postForm(h, "/setup/unifi/create-client", url.Values{"new_client_name": {"PIA Locked"}}, true)
+	if locked.Code != http.StatusNotFound {
+		t.Fatalf("locked create-client status = %d, want 404", locked.Code)
+	}
+
+	// Dashboard missing-client action rejects cross-origin and allows same-origin.
+	dashBad := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/actions/create-client", nil)
+	dashBad.Host = "127.0.0.1:8080"
+	dashBad.Header.Set("Origin", "https://evil.example")
+	dashBadRec := httptest.NewRecorder()
+	h.ServeHTTP(dashBadRec, dashBad)
+	if dashBadRec.Code != http.StatusForbidden {
+		t.Fatalf("cross-origin /actions/create-client status = %d, want 403", dashBadRec.Code)
+	}
+	dashGet := httptest.NewRecorder()
+	h.ServeHTTP(dashGet, httptest.NewRequest(http.MethodGet, "/", nil))
+	if !strings.Contains(dashGet.Body.String(), "Create WireGuard Client on UniFi") {
+		t.Fatalf("expected missing-client recovery button on dashboard")
+	}
+	dashOK := postForm(h, "/actions/create-client", url.Values{}, true)
+	if dashOK.Code != http.StatusOK {
+		t.Fatalf("same-origin /actions/create-client status = %d, want 200", dashOK.Code)
+	}
+}

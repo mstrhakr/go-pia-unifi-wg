@@ -94,8 +94,14 @@ test('setup wizard completes full htmx flow, redacts exports, persists 0600, and
     await page.getByLabel(/CA Toronto/).check();
     await page.getByRole('button', { name: 'Continue to Step 3' }).click();
 
-    // Step 3: Generate redacted export and verify secrets never appear in HTML.
+    // Step 3: Create a new WireGuard VPN client directly on UniFi, verify PBR reminder.
     await expect(page.getByRole('heading', { level: 2, name: /Step 3: Select VPN Client/ })).toBeVisible();
+    await page.getByLabel('New VPN Client Name').fill('PIA Fresh (E2E)');
+    await page.getByRole('button', { name: 'Create WireGuard Client' }).click();
+    await expect(page.getByText(/Policy-Based Routes/).first()).toBeVisible();
+    await expect(page.getByLabel(/Target UniFi WireGuard VPN Client/)).toHaveValue('PIA Fresh (E2E)');
+
+    // Generate redacted export and verify secrets never appear in HTML.
     await page.getByLabel(/Webhook Notification URL/).fill(secretNotify);
     await page.getByRole('button', { name: 'Generate .env / Compose Export' }).click();
     await expect(page.locator('#export-env')).toContainText('PIA_PASSWORD=<your-pia-password>');
@@ -115,11 +121,11 @@ test('setup wizard completes full htmx flow, redacts exports, persists 0600, and
       tunnel_status: 'CONNECTED',
     });
 
-    // Verify saved config file exists with mode 0600.
+    // Verify saved config file exists with mode 0600 and uses the newly created client.
     const st = await stat(configFile);
     expect(st.mode & 0o777).toBe(0o600);
     const saved = JSON.parse(await readFile(configFile, 'utf8'));
-    expect(saved.unifi_vpn_client).toBe('PIA WireGuard (Demo)');
+    expect(saved.unifi_vpn_client).toBe('PIA Fresh (E2E)');
     expect(saved.pia_regions).toContain('ca_toronto');
 
     // Wizard endpoints are now locked (404).

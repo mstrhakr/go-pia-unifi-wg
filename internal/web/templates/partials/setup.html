@@ -148,11 +148,31 @@
   <p class="notice-inline">Running without a writable <code>{{.ConfigPath}}</code> mount (read-only mode). Use <strong>Generate .env / Compose Export</strong> below, or mount a writable <code>/config</code> volume to save directly.</p>
   {{end}}
 
+  {{if .ClientCreated}}
+  <p class="notice" role="status" aria-live="polite">Reminder: attach any desired <strong>Policy-Based Routes</strong> to <strong>{{.UniFiVPNClient}}</strong> under <em>UniFi Network &rarr; Settings &rarr; Routing &rarr; Policy-Based Routes</em> so device traffic uses the tunnel.</p>
+  {{end}}
+
+  {{if .CanCreateClient}}
+  <div class="subcard" aria-label="Create new UniFi WireGuard client">
+    <h3>Create New WireGuard VPN Client on UniFi</h3>
+    <p class="muted">Provisions live PIA credentials and creates a new <code>file</code>-mode WireGuard client directly — no throwaway <code>.conf</code> upload needed.</p>
+    <form class="wizard-form" method="post" action="/setup/unifi/create-client" hx-post="/setup/unifi/create-client" hx-target="#setup-panel" hx-swap="innerHTML" hx-disabled-elt="find button">
+      <div class="field">
+        <label for="new-client-name">New VPN Client Name</label>
+        <input id="new-client-name" name="new_client_name" type="text" placeholder="PIA WireGuard" value="{{if .UniFiVPNClient}}{{.UniFiVPNClient}}{{else}}PIA WireGuard{{end}}" required>
+      </div>
+      <div class="actions">
+        <button type="submit" class="btn-secondary">Create WireGuard Client</button>
+      </div>
+    </form>
+  </div>
+  {{end}}
+
   <form class="wizard-form" method="post" action="/setup/complete" hx-post="/setup/complete" hx-target="#setup-panel" hx-swap="innerHTML" hx-disabled-elt="find button">
     {{if .UniFiClients}}
     <div class="subcard">
       <h3>Discovered UniFi WireGuard Clients</h3>
-      <p class="muted">Select an existing client below (automatic client creation is planned in #23).</p>
+      <p class="muted">Select an existing client below or enter a name / <code>_id</code>.</p>
       <div class="client-list">
         {{range .UniFiClients}}
         <label class="checkbox-field">

@@ -205,3 +205,25 @@ func TestNotifyConfig(t *testing.T) {
 		t.Fatalf("unexpected notify config: url=%q format=%q cooldown=%s", cfg.NotifyURL, cfg.NotifyFormat, cfg.NotifyCooldown)
 	}
 }
+
+func TestUniFiAutoCreateClientConfig(t *testing.T) {
+	env := baseDaemonEnv()
+	cfg, err := LoadFrom(ModeDaemon, mapEnv(env), mapFiles(nil))
+	if err != nil {
+		t.Fatalf("LoadFrom() default error = %v", err)
+	}
+	if cfg.UniFiAutoCreateClient {
+		t.Fatal("expected UNIFI_AUTO_CREATE_CLIENT to default to false")
+	}
+
+	env["UNIFI_AUTO_CREATE_CLIENT"] = "true"
+	cfg, err = LoadFrom(ModeDaemon, mapEnv(env), mapFiles(nil))
+	if err != nil || !cfg.UniFiAutoCreateClient {
+		t.Fatalf("expected UNIFI_AUTO_CREATE_CLIENT=true, got %v err=%v", cfg.UniFiAutoCreateClient, err)
+	}
+
+	env["UNIFI_AUTO_CREATE_CLIENT"] = "maybe"
+	if _, err := LoadFrom(ModeDaemon, mapEnv(env), mapFiles(nil)); err == nil {
+		t.Fatal("expected error for invalid UNIFI_AUTO_CREATE_CLIENT boolean")
+	}
+}

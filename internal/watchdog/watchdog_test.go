@@ -65,10 +65,12 @@ func (f *fakePIA) Provision(ctx context.Context, user, pass string, regions []st
 type fakeUniFi struct {
 	mu        sync.Mutex
 	row       map[string]any
+	extraRows []map[string]any
 	conns     []unifi.VPNConnection
 	connFn    func(updates int, pollCall int) []unifi.VPNConnection
 	connErr   error
 	updates   int
+	creates   int
 	pollCalls int
 }
 
@@ -93,7 +95,12 @@ func newFakeUniFi() *fakeUniFi {
 func (f *fakeUniFi) ListNetworks(ctx context.Context) ([]map[string]any, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return []map[string]any{f.row}, nil
+	var out []map[string]any
+	if f.row != nil {
+		out = append(out, f.row)
+	}
+	out = append(out, f.extraRows...)
+	return out, nil
 }
 
 func (f *fakeUniFi) UpdateNetwork(ctx context.Context, id string, entry map[string]any) (map[string]any, error) {
@@ -102,6 +109,19 @@ func (f *fakeUniFi) UpdateNetwork(ctx context.Context, id string, entry map[stri
 	f.updates++
 	f.row = entry
 	return entry, nil
+}
+
+func (f *fakeUniFi) CreateNetwork(ctx context.Context, entry map[string]any) (map[string]any, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.creates++
+	created := make(map[string]any, len(entry)+1)
+	for k, v := range entry {
+		created[k] = v
+	}
+	created["_id"] = "wg-created-1"
+	f.row = created
+	return created, nil
 }
 
 func (f *fakeUniFi) VPNConnections(ctx context.Context) ([]unifi.VPNConnection, error) {
@@ -519,5 +539,90 @@ func TestWatchdogSingleBlipDoesNotNotifyRecovery(t *testing.T) {
 
 	if evts := fn.list(); len(evts) != 0 {
 		t.Fatalf("expected zero notifications for single transient blip, got %+v", evts)
+	}
+}
+
+func TestWatchdogMissingClientAutoCreateDefaultFalseAndOptIn(t *testing.T) {
+	// Default UniFiAutoCreateClient=false must NOT create a client.
+	fp := &fakePIA{}
+	fu := &fakeUniFi{}
+	cfg := testConfig()
+	cfg.UniFiVPNClient = "PIA New"
+	d := New(cfg, fp, fu, quietLogger())
+	d.CheckHealth(context.Background())
+
+	if fu.creates != 0 {
+		t.Fatalf("expected 0 CreateNetwork calls when auto-create is false, got %d", fu.creates)
+	}
+	if snap := d.Snapshot(); !snap.TargetMissing {
+		t.Fatalf("expected TargetMissing=true when client is absent, got %+v", snap)
+	}
+
+	// Explicit CreateClient creates once, clears TargetMissing, and records Policy-Based Routes reminder.
+	assessment, err := d.CreateClient(context.Background(), "manual_create", false)
+	if err != nil {
+		t.Fatalf("CreateClient failed: %v", err)
+	}
+	if assessment.ID != "wg-created-1" || assessment.Mode != "file" || fu.creates != 1 {
+		t.Fatalf("unexpected CreateClient result: %+v creates=%d", assessment, fu.creates)
+	}
+	snap := d.Snapshot()
+	if snap.TargetMissing || snap.TargetID != "wg-created-1" {
+		t.Fatalf("expected TargetMissing cleared and TargetID set, got %+v", snap)
+	}
+	foundReminder := false
+	for _, e := range snap.Events {
+		if strings.Contains(e.Message, "Policy-Based Routes") {
+			foundReminder = true
+		}
+		if strings.Contains(e.Message, "PrivateKey") {
+			t.Fatalf("event leaked private key: %q", e.Message)
+		}
+	}
+	if !foundReminder {
+		t.Fatalf("expected Policy-Based Routes reminder event, got %+v", snap.Events)
+	}
+
+	// Opt-in auto-create via CheckHealth creates on missing client.
+	fu2 := &fakeUniFi{conns: []unifi.VPNConnection{{NetworkID: "wg-created-1", Status: "CONNECTED"}}}
+	cfg2 := testConfig()
+	cfg2.UniFiVPNClient = "PIA Auto"
+	cfg2.UniFiAutoCreateClient = true
+	d2 := New(cfg2, &fakePIA{}, fu2, quietLogger())
+	d2.CheckHealth(context.Background())
+	if fu2.creates != 1 || d2.Snapshot().TargetMissing || d2.Snapshot().TunnelStatus != "CONNECTED" {
+		t.Fatalf("auto-create failed: creates=%d snap=%+v", fu2.creates, d2.Snapshot())
+	}
+
+	// Calling CheckHealth again must NOT create duplicates.
+	d2.CheckHealth(context.Background())
+	if fu2.creates != 1 {
+		t.Fatalf("expected no duplicate CreateNetwork calls, got %d", fu2.creates)
+	}
+}
+
+func TestWatchdogCreateClientRefusesDuplicateAndNonWGCollision(t *testing.T) {
+	fu := newFakeUniFi()
+	cfg := testConfig()
+	d := New(cfg, &fakePIA{}, fu, quietLogger())
+	if _, err := d.CreateClient(context.Background(), "init-client", false); err == nil || !strings.Contains(err.Error(), "already exists") {
+		t.Fatalf("expected duplicate client error, got %v", err)
+	}
+	if fu.creates != 0 {
+		t.Fatalf("expected 0 creates on duplicate, got %d", fu.creates)
+	}
+
+	fu2 := &fakeUniFi{
+		extraRows: []map[string]any{{"_id": "lan1", "name": "Default LAN", "purpose": "corporate"}},
+	}
+	cfg2 := testConfig()
+	cfg2.UniFiVPNClient = "Default LAN"
+	cfg2.UniFiAutoCreateClient = true
+	d2 := New(cfg2, &fakePIA{}, fu2, quietLogger())
+	if _, err := d2.CreateClient(context.Background(), "init-client", false); err == nil || !strings.Contains(err.Error(), "not a WireGuard VPN client") {
+		t.Fatalf("expected non-WG collision error, got %v", err)
+	}
+	if fu2.creates != 0 {
+		t.Fatalf("expected 0 creates on non-WG collision, got %d", fu2.creates)
 	}
 }
