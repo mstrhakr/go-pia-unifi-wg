@@ -20,7 +20,7 @@ const (
 	localKeyHint     = "API key must be a local key created on the console (Settings -> Control Plane -> Integrations), not a Site Manager key from unifi.ui.com"
 )
 
-var idPattern = regexp.MustCompile(`^[A-Za-z0-9]+$`)
+var idPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$`)
 
 // VPNConnection mirrors entries returned by GET /v2/api/site/{site}/vpn/connections.
 type VPNConnection struct {
@@ -151,7 +151,7 @@ func (c *Client) UpdateNetwork(ctx context.Context, id string, entry map[string]
 	if err != nil {
 		return nil, fmt.Errorf("encode networkconf row: %w", err)
 	}
-	path := fmt.Sprintf("%s/api/s/%s/rest/networkconf/%s", c.prefix(), url.PathEscape(c.site()), id)
+	path := fmt.Sprintf("%s/api/s/%s/rest/networkconf/%s", c.prefix(), url.PathEscape(c.site()), url.PathEscape(id))
 	raw, status, err := c.do(ctx, http.MethodPut, path, body)
 	if err != nil {
 		return nil, err

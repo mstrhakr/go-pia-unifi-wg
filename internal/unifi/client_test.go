@@ -252,6 +252,41 @@ func TestClientEndpointsAndMetaRC(t *testing.T) {
 	}
 }
 
+func TestUpdateNetworkUUIDAndInvalidID(t *testing.T) {
+	const uuidID = "8f29c610-e700-45f4-a907-170ca53f59ec"
+	var gotPath string
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		_, _ = w.Write([]byte(`{"meta":{"rc":"ok"},"data":[{"_id":"` + uuidID + `","ip_subnet":"10.2.3.4/32"}]}`))
+	}))
+	defer srv.Close()
+
+	c := &Client{
+		BaseURL:    srv.URL,
+		APIKey:     "key",
+		Site:       "default",
+		HTTPClient: srv.Client(),
+	}
+
+	stored, err := c.UpdateNetwork(context.Background(), uuidID, map[string]any{"_id": uuidID})
+	if err != nil {
+		t.Fatalf("UpdateNetwork(uuid) error = %v", err)
+	}
+	wantPath := "/proxy/network/api/s/default/rest/networkconf/" + uuidID
+	if gotPath != wantPath {
+		t.Fatalf("UpdateNetwork(uuid) path = %q, want %q", gotPath, wantPath)
+	}
+	if stored["_id"] != uuidID {
+		t.Fatalf("UpdateNetwork(uuid) stored = %#v", stored)
+	}
+
+	for _, badID := range []string{"", "../bad", "foo/bar", "-leading-hyphen", "_leading_underscore", "has.dot", "has space", "a?b=c"} {
+		if _, err := c.UpdateNetwork(context.Background(), badID, map[string]any{}); err == nil {
+			t.Fatalf("expected error for invalid network id %q", badID)
+		}
+	}
+}
+
 func readAll(t *testing.T, r *http.Request) []byte {
 	t.Helper()
 	var raw json.RawMessage
