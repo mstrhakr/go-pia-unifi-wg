@@ -34,6 +34,8 @@ services:
     volumes:
       # Optional: mount a pinned UDM Pro PEM certificate or private CA.
       - ./certs:/certs:ro
+      # Optional: mount a writable /config volume to persist Web Setup Wizard settings (mode 0600).
+      # - ./config:/config
     read_only: true
     cap_drop:
       - ALL

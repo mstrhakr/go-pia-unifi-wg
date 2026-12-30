@@ -1,0 +1,218 @@
+{{define "setup"}}
+<section class="card wizard" aria-label="Setup wizard">
+  <nav class="stepper" aria-label="Setup steps">
+    <form method="post" action="/setup/step" hx-post="/setup/step" hx-target="#setup-panel" hx-swap="innerHTML">
+      <input type="hidden" name="step" value="1">
+      <button type="submit" class="step-btn{{if eq .Step 1}} is-active{{end}}{{if .UniFiVerified}} is-done{{end}}"{{if eq .Step 1}} aria-current="step"{{end}}>1. UniFi &amp; TLS</button>
+    </form>
+    <form method="post" action="/setup/step" hx-post="/setup/step" hx-target="#setup-panel" hx-swap="innerHTML">
+      <input type="hidden" name="step" value="2">
+      <button type="submit" class="step-btn{{if eq .Step 2}} is-active{{end}}{{if and .PIAVerified (gt .SelectedCount 0)}} is-done{{end}}"{{if eq .Step 2}} aria-current="step"{{end}}{{if lt .MaxUnlocked 2}} disabled{{end}}>2. PIA &amp; Regions</button>
+    </form>
+    <form method="post" action="/setup/step" hx-post="/setup/step" hx-target="#setup-panel" hx-swap="innerHTML">
+      <input type="hidden" name="step" value="3">
+      <button type="submit" class="step-btn{{if eq .Step 3}} is-active{{end}}"{{if eq .Step 3}} aria-current="step"{{end}}{{if lt .MaxUnlocked 3}} disabled{{end}}>3. Client &amp; Save</button>
+    </form>
+  </nav>
+
+  {{if .Notice}}
+  <p class="notice" role="status" aria-live="polite">{{.Notice}}</p>
+  {{end}}
+  {{if .Error}}
+  <p class="alert" role="alert">{{.Error}}</p>
+  {{end}}
+
+  {{if eq .Step 1}}
+  <h2>Step 1: Connect to UniFi &amp; Pin TLS Certificate</h2>
+  <p class="muted">Probe your UniFi OS console certificate, verify its SHA-256 fingerprint, and test your local <code>X-API-KEY</code> (from <em>Settings &rarr; Control Plane &rarr; Integrations</em>).</p>
+
+  <form class="wizard-form" method="post" action="/setup/unifi/probe" hx-post="/setup/unifi/probe" hx-target="#setup-panel" hx-swap="innerHTML" hx-disabled-elt="find button">
+    <div class="field">
+      <label for="unifi-url">UniFi URL</label>
+      <input id="unifi-url" name="unifi_url" type="url" placeholder="https://192.168.1.1" value="{{.UniFiURL}}" required>
+    </div>
+    <div class="field-row">
+      <div class="field">
+        <label for="unifi-site">Site</label>
+        <input id="unifi-site" name="unifi_site" type="text" value="{{if .UniFiSite}}{{.UniFiSite}}{{else}}default{{end}}">
+      </div>
+      <label class="checkbox-field" for="unifi-self-hosted">
+        <input id="unifi-self-hosted" name="unifi_self_hosted" type="checkbox" value="true"{{if .UniFiSelfHosted}} checked{{end}}>
+        <span>Self-hosted controller (omit <code>/proxy/network</code>)</span>
+      </label>
+    </div>
+    <div class="actions">
+      <button type="submit" class="btn-secondary">Probe TLS Certificate</button>
+    </div>
+  </form>
+
+  {{if .ProbedCert}}
+  <div class="subcard" aria-label="Probed TLS certificate">
+    <h3>Probed TLS Certificate</h3>
+    <dl class="metrics">
+      <div><dt>Subject</dt><dd>{{.ProbedCert.Subject}}</dd></div>
+      <div><dt>Issuer</dt><dd>{{.ProbedCert.Issuer}}</dd></div>
+      <div><dt>Self-Signed</dt><dd>{{if .ProbedCert.SelfSigned}}Yes{{else}}No{{end}}</dd></div>
+      <div><dt>Valid</dt><dd>{{.ProbedCert.NotBefore}} &rarr; {{.ProbedCert.NotAfter}}</dd></div>
+      {{if .ProbedSANs}}<div><dt>SANs</dt><dd>{{.ProbedSANs}}</dd></div>{{end}}
+    </dl>
+    <div class="fingerprint-box">
+      <span class="label">SHA-256 Fingerprint</span>
+      <code id="probed-sha256">{{.ProbedCert.SHA256}}</code>
+    </div>
+  </div>
+  {{end}}
+
+  <form class="wizard-form" method="post" action="/setup/unifi/verify" hx-post="/setup/unifi/verify" hx-target="#setup-panel" hx-swap="innerHTML" hx-disabled-elt="find button">
+    <input type="hidden" name="unifi_url" value="{{.UniFiURL}}" data-sync-from="unifi-url">
+    <input type="hidden" name="unifi_site" value="{{.UniFiSite}}" data-sync-from="unifi-site">
+    <input type="hidden" name="unifi_self_hosted" value="{{if .UniFiSelfHosted}}true{{end}}" data-sync-checkbox="unifi-self-hosted">
+
+    {{if .ProbedCert}}
+    <label class="checkbox-field" for="confirm-cert">
+      <input id="confirm-cert" name="confirm_cert" type="checkbox" value="true"{{if .CertConfirmed}} checked{{end}}>
+      <span>I confirm this SHA-256 fingerprint matches my UniFi console and want to pin it.</span>
+    </label>
+    {{end}}
+
+    <div class="field">
+      <label for="cert-sha256">Manual SHA-256 Pin <span class="muted">(optional if probed above)</span></label>
+      <input id="cert-sha256" name="cert_sha256" type="text" placeholder="Leave blank to use probed cert or system CA" value="{{.CertSHA256}}">
+    </div>
+    <div class="field">
+      <label for="unifi-api-key">Local UniFi API Key (<code>X-API-KEY</code>)</label>
+      <input id="unifi-api-key" name="unifi_api_key" type="password" autocomplete="off" placeholder="{{if .HasUniFiAPIKey}}Saved in wizard session (leave blank to keep){{else}}Paste local API key{{end}}"{{if not .HasUniFiAPIKey}} required{{end}}>
+    </div>
+    <div class="actions">
+      <button type="submit">Verify UniFi Connection</button>
+    </div>
+  </form>
+  {{end}}
+
+  {{if eq .Step 2}}
+  <h2>Step 2: Verify PIA Account &amp; Choose Regions</h2>
+  <p class="muted">Credentials are verified against PIA's token API and are never echoed back to the browser or written to logs.</p>
+
+  <form class="wizard-form" method="post" action="/setup/pia/verify" hx-post="/setup/pia/verify" hx-target="#setup-panel" hx-swap="innerHTML" hx-disabled-elt="find button">
+    <div class="field-row">
+      <div class="field">
+        <label for="pia-username">PIA Username</label>
+        <input id="pia-username" name="pia_username" type="text" placeholder="p1234567" autocomplete="username" value="{{.PIAUsername}}" required>
+      </div>
+      <div class="field">
+        <label for="pia-password">PIA Password</label>
+        <input id="pia-password" name="pia_password" type="password" autocomplete="off" placeholder="{{if .HasPIAPassword}}Saved in wizard session (leave blank to keep){{else}}Enter PIA password{{end}}"{{if not .HasPIAPassword}} required{{end}}>
+      </div>
+    </div>
+    <div class="actions">
+      <button type="submit" class="{{if .PIAVerified}}btn-secondary{{end}}">Verify PIA &amp; Load Regions</button>
+    </div>
+  </form>
+
+  {{if .PIAVerified}}
+  <form class="wizard-form" method="post" action="/setup/pia/select" hx-post="/setup/pia/select" hx-target="#setup-panel" hx-swap="innerHTML" hx-disabled-elt="find button">
+    <div class="field">
+      <label for="region-filter">Filter WireGuard Regions</label>
+      <input id="region-filter" type="search" placeholder="Filter by name, ID, or country…" data-filter-list="region-list">
+    </div>
+    <fieldset class="region-picker">
+      <legend>Select one or more WireGuard regions</legend>
+      <div id="region-list" class="region-grid">
+        {{range .Regions}}
+        <label class="region-option" data-filter-text="{{.Name}} {{.ID}} {{.Country}}">
+          <input type="checkbox" name="pia_regions" value="{{.ID}}"{{if .Selected}} checked{{end}}>
+          <span class="region-meta">
+            <strong>{{.Name}}</strong>
+            <span class="muted"><code>{{.ID}}</code> &middot; {{.Country}}{{if .PortForward}} &middot; PF{{end}} &middot; {{.ServerCount}} srv</span>
+          </span>
+        </label>
+        {{end}}
+      </div>
+    </fieldset>
+    <div class="field">
+      <label for="pia-dns">PIA DNS Override <span class="muted">(optional IPv4 list, comma-separated)</span></label>
+      <input id="pia-dns" name="pia_dns" type="text" placeholder="Leave blank to keep existing UniFi DNS" value="{{.PIADNS}}">
+    </div>
+    <div class="actions">
+      <button type="submit">Continue to Step 3</button>
+    </div>
+  </form>
+  {{end}}
+  {{end}}
+
+  {{if eq .Step 3}}
+  <h2>Step 3: Select VPN Client &amp; Save or Export</h2>
+  {{if .CanPersist}}
+  <p class="notice-inline">Writable config path detected at <code>{{.ConfigPath}}</code>. Saving writes mode <code>0600</code> and starts the watchdog immediately without a restart.</p>
+  {{else}}
+  <p class="notice-inline">Running without a writable <code>{{.ConfigPath}}</code> mount (read-only mode). Use <strong>Generate .env / Compose Export</strong> below, or mount a writable <code>/config</code> volume to save directly.</p>
+  {{end}}
+
+  <form class="wizard-form" method="post" action="/setup/complete" hx-post="/setup/complete" hx-target="#setup-panel" hx-swap="innerHTML" hx-disabled-elt="find button">
+    {{if .UniFiClients}}
+    <div class="subcard">
+      <h3>Discovered UniFi WireGuard Clients</h3>
+      <p class="muted">Select an existing client below (automatic client creation is planned in #23).</p>
+      <div class="client-list">
+        {{range .UniFiClients}}
+        <label class="checkbox-field">
+          <input type="radio" name="unifi_vpn_client_choice" value="{{.Name}}" data-fill-target="unifi-vpn-client"{{if eq $.UniFiVPNClient .Name}} checked{{end}}>
+          <span><strong>{{.Name}}</strong> <span class="muted">(<code>{{.ID}}</code>, {{.Mode}}{{if .Enabled}}, enabled{{else}}, disabled{{end}})</span></span>
+        </label>
+        {{end}}
+      </div>
+    </div>
+    {{end}}
+
+    <div class="field">
+      <label for="unifi-vpn-client">Target UniFi WireGuard VPN Client (name or <code>_id</code>)</label>
+      <input id="unifi-vpn-client" name="unifi_vpn_client" type="text" value="{{.UniFiVPNClient}}" placeholder="PIA WireGuard" required>
+    </div>
+
+    <div class="field-row">
+      <div class="field">
+        <label for="notify-url">Webhook Notification URL <span class="muted">(optional)</span></label>
+        <input id="notify-url" name="notify_url" type="password" autocomplete="off" placeholder="{{if .HasNotifyURL}}Saved in wizard session (leave blank to keep){{else}}https://ntfy.sh/topic or Discord/Gotify/Pushover URL{{end}}">
+      </div>
+      <div class="field">
+        <label for="notify-format">Webhook Format</label>
+        <select id="notify-format" name="notify_format">
+          <option value="auto"{{if eq .NotifyFormat "auto"}} selected{{end}}>auto</option>
+          <option value="generic"{{if eq .NotifyFormat "generic"}} selected{{end}}>generic</option>
+          <option value="discord"{{if eq .NotifyFormat "discord"}} selected{{end}}>discord</option>
+          <option value="ntfy"{{if eq .NotifyFormat "ntfy"}} selected{{end}}>ntfy</option>
+          <option value="gotify"{{if eq .NotifyFormat "gotify"}} selected{{end}}>gotify</option>
+          <option value="pushover"{{if eq .NotifyFormat "pushover"}} selected{{end}}>pushover</option>
+        </select>
+      </div>
+    </div>
+
+    <div class="actions">
+      <button type="submit" name="action" value="persist"{{if not .CanPersist}} disabled{{end}}>Save &amp; Start Watchdog</button>
+      <button type="submit" name="action" value="export" class="btn-secondary">Generate .env / Compose Export</button>
+    </div>
+  </form>
+
+  {{if .HasExport}}
+  <div class="subcard" aria-label="Redacted configuration export">
+    <h3>Redacted Configuration Export</h3>
+    <p class="muted">Secrets (<code>PIA_PASSWORD</code>, <code>UNIFI_API_KEY</code>, <code>NOTIFY_URL</code>) are replaced with placeholders so they are never echoed in HTML or logs.</p>
+    <div class="export-block">
+      <div class="export-header">
+        <span class="label">.env</span>
+        <button type="button" class="btn-link" data-copy-target="export-env">Copy .env</button>
+      </div>
+      <pre id="export-env"><code>{{.ExportEnv}}</code></pre>
+    </div>
+    <div class="export-block">
+      <div class="export-header">
+        <span class="label">compose.yaml</span>
+        <button type="button" class="btn-link" data-copy-target="export-compose">Copy Compose</button>
+      </div>
+      <pre id="export-compose"><code>{{.ExportCompose}}</code></pre>
+    </div>
+  </div>
+  {{end}}
+  {{end}}
+</section>
+{{end}}

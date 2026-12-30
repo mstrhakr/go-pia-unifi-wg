@@ -15,9 +15,15 @@
       <h1>PIA-to-UniFi WireGuard</h1>
       <p>Automated WireGuard key provisioning and tunnel watchdog for UniFi OS.</p>
     </header>
-    <div id="status-panel" hx-get="/partials/status" hx-trigger="every 15s" hx-swap="innerHTML">
-      {{template "status" .}}
+    {{if .SetupMode}}
+    <div id="setup-panel">
+      {{template "setup" .Setup}}
     </div>
+    {{else}}
+    <div id="status-panel" hx-get="/partials/status" hx-trigger="every 15s" hx-swap="innerHTML">
+      {{template "status" .Status}}
+    </div>
+    {{end}}
     <p id="request-error" role="alert" hidden></p>
     <footer><a href="/healthz">Service health</a></footer>
   </main>

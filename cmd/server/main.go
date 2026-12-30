@@ -228,6 +228,7 @@ func runDaemon(ctx context.Context, cfg config.Config, logger *slog.Logger) erro
 	var (
 		handler    http.Handler
 		daemonDone chan struct{}
+		controller *daemonController
 	)
 
 	switch {
@@ -245,20 +246,27 @@ func runDaemon(ctx context.Context, cfg config.Config, logger *slog.Logger) erro
 		handler = web.Handler(daemon.Snapshot, daemon.TriggerRotate)
 
 	case !cfg.IsConfigured():
-		logger.Warn("starting in unconfigured standby mode; set required env vars to enable watchdog",
-			"missing", cfg.Missing)
-		standby := func() watchdog.Snapshot {
-			return watchdog.Snapshot{
-				TunnelStatus:     "UNCONFIGURED",
-				FailureThreshold: cfg.FailureThreshold,
-				Events: []watchdog.Event{{
-					At:      time.Now().UTC(),
-					Level:   "warn",
-					Message: "Set " + strings.Join(cfg.Missing, ", ") + " to enable sync and monitoring.",
-				}},
-			}
+		var setupBackend *web.SetupBackend
+		if cfg.DemoSetup {
+			logger.Info("starting in DEMO_SETUP mode with deterministic Setup Wizard backends", "config_file", cfg.ConfigFile)
+			controller = newDaemonController(ctx, cfg, logger, func(c config.Config) (watchdog.PIAClient, watchdog.UniFiClient, error) {
+				p, u := newDemoBackendsFor(c.UniFiVPNClient)
+				return p, u, nil
+			}, true)
+			setupBackend = newDemoSetupBackend(cfg, controller)
+		} else {
+			logger.Warn("starting in unconfigured standby mode; open the web Setup Wizard or set required env vars",
+				"missing", cfg.Missing, "config_file", cfg.ConfigFile)
+			controller = newDaemonController(ctx, cfg, logger, func(c config.Config) (watchdog.PIAClient, watchdog.UniFiClient, error) {
+				u, err := newUniFiClient(c)
+				if err != nil {
+					return nil, nil, err
+				}
+				return pia.NewClient(c.HTTPTimeout), u, nil
+			}, cfg.SyncOnStartup)
+			setupBackend = newRealSetupBackend(cfg, controller)
 		}
-		handler = web.Handler(standby, nil)
+		handler = web.HandlerWithSetup(controller.Snapshot, controller.TriggerRotate, setupBackend)
 
 	default:
 		uniFiClient, err := newUniFiClient(cfg)
@@ -289,7 +297,7 @@ func runDaemon(ctx context.Context, cfg config.Config, logger *slog.Logger) erro
 	}
 	serverErr := make(chan error, 1)
 	go func() { serverErr <- server.ListenAndServe() }()
-	logger.Info("daemon starting", "addr", cfg.Addr, "client", cfg.UniFiVPNClient, "regions", cfg.PIARegions, "demo", cfg.DemoMode, "configured", cfg.IsConfigured())
+	logger.Info("daemon starting", "addr", cfg.Addr, "client", cfg.UniFiVPNClient, "regions", cfg.PIARegions, "demo", cfg.DemoMode, "demo_setup", cfg.DemoSetup, "configured", cfg.IsConfigured())
 
 	select {
 	case err := <-serverErr:
@@ -306,6 +314,9 @@ func runDaemon(ctx context.Context, cfg config.Config, logger *slog.Logger) erro
 		}
 		if daemonDone != nil {
 			<-daemonDone
+		}
+		if controller != nil {
+			controller.Wait()
 		}
 		logger.Info("daemon stopped")
 		return nil
