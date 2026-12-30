@@ -13,37 +13,46 @@ No Node.js, curl, or shell scripts required.
 - **Built-in diagnostics & dry run** — `-diagnose` probes your console certificate, validates your local API key, and prints redacted `networkconf` and `vpn/connections` fields. `-once -dry-run` tests PIA provisioning and prints redacted diffs without modifying UniFi.
 - **Minimal embedded dashboard** — lightweight server-rendered HTML + self-hosted `htmx` status page with `/healthz` JSON and a CSRF-protected **Rotate Now** button.
 
-## Quick Start (Unraid / Docker Compose)
+## Quick Start (GHCR / Unraid / Docker Compose)
 
 Keep the container on your **normal LAN network** so a VPN kill-switch never isolates it from the UDM Pro or PIA API.
 
-### 1. Create a local UniFi API key
+### 1. Generate a bootstrap WireGuard `.conf` & upload it to UniFi
+```bash
+docker run --rm ghcr.io/mstrhakr/go-pia-unifi-wg:latest -init-conf > PIA-bootstrap.conf
+```
+Upload `PIA-bootstrap.conf` under **UniFi Network → Settings → VPN → VPN Client → Create New → WireGuard (File)** and give it a clear name (e.g., `PIA WireGuard`). The container replaces the placeholder keys and endpoint on its first sync.
+
+### 2. List available PIA WireGuard regions (optional)
+```bash
+docker run --rm ghcr.io/mstrhakr/go-pia-unifi-wg:latest -list-regions
+```
+
+### 3. Create a local UniFi API key & inspect your UDM Pro cert
 In UniFi OS, go to **Settings → Control Plane → Integrations** and create a local API key. (A Site Manager key from `unifi.ui.com` will return `401 Unauthorized`.)
 
-### 2. Inspect your UDM Pro certificate & VPN client
 ```bash
 cp .env.example .env
 # Edit .env with UNIFI_URL and UNIFI_API_KEY, then run:
-docker build -t go-pia-unifi-wg:local .
-docker run --rm --env-file .env go-pia-unifi-wg:local -diagnose
+docker run --rm --env-file .env ghcr.io/mstrhakr/go-pia-unifi-wg:latest -diagnose
 ```
 Copy the printed `UNIFI_CERT_SHA256` into `.env` and re-run `-diagnose` to verify your API key and inspect your WireGuard VPN Client row (`file` or `manual` mode) and `vpn/connections` fields.
 
-### 3. Dry-run a rotation
+### 4. Dry-run a rotation & start the daemon
 ```bash
-docker run --rm --env-file .env go-pia-unifi-wg:local -once -dry-run
-```
-
-### 4. Start the daemon
-```bash
+docker run --rm --env-file .env ghcr.io/mstrhakr/go-pia-unifi-wg:latest -once -dry-run
 docker compose up -d
 ```
 The status dashboard listens on `http://127.0.0.1:8080` (configurable via `APP_PORT`).
+
+**Unraid:** An importable Docker template is available at [`deploy/unraid/my-go-pia-unifi-wg.xml`](deploy/unraid/my-go-pia-unifi-wg.xml).
 
 ## CLI Flags
 
 | Flag | Description |
 | --- | --- |
+| `-init-conf` | Print a valid throwaway WireGuard `.conf` (fresh X25519 keys) for initial UniFi client upload. |
+| `-list-regions` | Fetch and print PIA's live WireGuard region IDs, names, countries, and server counts. |
 | `-diagnose` | Probe TLS cert, verify `X-API-KEY`, list redacted WireGuard clients and `vpn/connections` fields. |
 | `-once` | Run a single provisioning + update cycle and exit. |
 | `-dry-run` | With `-once`, register with PIA and print redacted UniFi changes without writing. |

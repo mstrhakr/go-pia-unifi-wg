@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 	"sort"
 	"strings"
 	"syscall"
+	"text/tabwriter"
 	"time"
 
 	"github.com/mstrhakr/go-pia-unifi-wg/internal/config"
@@ -33,6 +35,8 @@ var (
 func main() {
 	healthcheck := flag.Bool("healthcheck", false, "check the running service and exit")
 	showVersion := flag.Bool("version", false, "print build version and exit")
+	initConf := flag.Bool("init-conf", false, "print a valid throwaway WireGuard .conf for initial UniFi VPN client setup and exit")
+	listRegions := flag.Bool("list-regions", false, "fetch and print available PIA WireGuard regions and exit")
 	diagnose := flag.Bool("diagnose", false, "inspect UniFi TLS cert, API key, WireGuard clients, and vpn/connections schema without modifying anything")
 	once := flag.Bool("once", false, "run a single rotation cycle and exit")
 	dryRun := flag.Bool("dry-run", false, "when used with -once, register with PIA and print redacted UniFi changes without writing")
@@ -40,6 +44,35 @@ func main() {
 
 	if *showVersion {
 		fmt.Printf("%s commit=%s built=%s\n", version, commit, date)
+		return
+	}
+
+	if *initConf {
+		dns := strings.TrimSpace(os.Getenv("PIA_DNS"))
+		if dns == "" {
+			dns = config.DefaultPIADNS
+		} else {
+			if err := validateIPv4List(dns); err != nil {
+				slog.Error("invalid PIA_DNS", "error", err)
+				os.Exit(1)
+			}
+		}
+		conf, err := generateInitConf(dns)
+		if err != nil {
+			slog.Error("failed to generate bootstrap config", "error", err)
+			os.Exit(1)
+		}
+		fmt.Print(conf)
+		return
+	}
+
+	if *listRegions {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		if err := writeRegionList(ctx, os.Stdout, pia.NewClient(20*time.Second)); err != nil {
+			slog.Error("failed to list PIA regions", "error", err)
+			os.Exit(1)
+		}
 		return
 	}
 
@@ -334,4 +367,57 @@ func ptrVal(p *int64) any {
 		return nil
 	}
 	return *p
+}
+
+func generateInitConf(dns string) (string, error) {
+	clientKeys, err := pia.GenerateKeyPair()
+	if err != nil {
+		return "", err
+	}
+	peerKeys, err := pia.GenerateKeyPair()
+	if err != nil {
+		return "", err
+	}
+	placeholder := pia.AddKeyResult{
+		PeerIP:     "10.0.0.2",
+		ServerKey:  peerKeys.PublicKey,
+		ServerIP:   "198.51.100.1",
+		ServerPort: pia.DefaultWireGuardPort,
+	}
+	return pia.BuildConfig(clientKeys, placeholder, dns, "Bootstrap Placeholder (replaced on first container sync)"), nil
+}
+
+func validateIPv4List(raw string) error {
+	parts := strings.Split(raw, ",")
+	if len(parts) == 0 {
+		return errors.New("must contain at least one IPv4 address")
+	}
+	for _, p := range parts {
+		ip := net.ParseIP(strings.TrimSpace(p))
+		if ip == nil || ip.To4() == nil {
+			return fmt.Errorf("%q is not a valid IPv4 address", strings.TrimSpace(p))
+		}
+	}
+	return nil
+}
+
+func writeRegionList(ctx context.Context, w io.Writer, client *pia.Client) error {
+	list, err := client.FetchServerList(ctx)
+	if err != nil {
+		return err
+	}
+	regions := append([]pia.Region(nil), list.Regions...)
+	sort.Slice(regions, func(i, j int) bool {
+		return regions[i].ID < regions[j].ID
+	})
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	if _, err := fmt.Fprintln(tw, "ID\tNAME\tCOUNTRY\tSERVERS\tPORT_FORWARD\tGEO"); err != nil {
+		return err
+	}
+	for _, r := range regions {
+		if _, err := fmt.Fprintf(tw, "%s\t%s\t%s\t%d\t%t\t%t\n", r.ID, r.Name, r.Country, len(r.Servers), r.PortForward, r.Geo); err != nil {
+			return err
+		}
+	}
+	return tw.Flush()
 }

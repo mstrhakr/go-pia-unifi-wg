@@ -1,7 +1,7 @@
 services:
   pia-unifi-wg:
     build: .
-    image: go-pia-unifi-wg:local
+    image: ghcr.io/mstrhakr/go-pia-unifi-wg:latest
     container_name: pia-unifi-wg
     # Keep on the normal LAN network so the watchdog is never isolated by a VPN kill-switch.
     ports:
