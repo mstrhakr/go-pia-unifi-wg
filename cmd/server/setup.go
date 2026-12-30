@@ -3,7 +3,9 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/mstrhakr/go-pia-unifi-wg/internal/config"
@@ -93,6 +95,61 @@ func newRealSetupBackend(cfg config.Config, controller *daemonController) *web.S
 			}
 			return out, nil
 		},
+		CreateUniFiClient: func(ctx context.Context, opts web.CreateClientOptions) (*web.CreateClientResult, error) {
+			client, err := unifi.NewClient(unifi.Options{
+				BaseURL:    opts.UniFiURL,
+				APIKey:     opts.UniFiAPIKey,
+				Site:       opts.UniFiSite,
+				SelfHosted: opts.UniFiSelfHosted,
+				CertSHA256: opts.UniFiCertSHA256,
+				Timeout:    cfg.HTTPTimeout,
+			})
+			if err != nil {
+				return nil, err
+			}
+			networks, err := client.ListNetworks(ctx)
+			if err != nil {
+				return nil, fmt.Errorf("list UniFi networks: %w", err)
+			}
+			if _, err := unifi.FindWireGuardClient(networks, opts.ClientName); err == nil {
+				return nil, fmt.Errorf("WireGuard VPN client %q already exists", opts.ClientName)
+			} else if !errors.Is(err, unifi.ErrClientNotFound) {
+				return nil, err
+			}
+			piaClient := pia.NewClient(cfg.HTTPTimeout)
+			prov, err := piaClient.Provision(ctx, opts.PIAUsername, opts.PIAPassword, opts.PIARegions)
+			if err != nil {
+				return nil, fmt.Errorf("provision PIA WireGuard: %w", err)
+			}
+			dns := strings.TrimSpace(opts.PIADNS)
+			if dns == "" {
+				dns = config.DefaultPIADNS
+			}
+			conf := pia.BuildConfigWithServer(prov.Keys, prov.Peer, dns, prov.Region.Name, prov.Server.CN)
+			payload, err := unifi.NewFileModeWireGuardClient(opts.ClientName, conf, pia.ConfigFileName(prov.Region.ID), prov.Peer.PeerIP)
+			if err != nil {
+				return nil, err
+			}
+			created, err := client.CreateNetwork(ctx, payload)
+			if err != nil {
+				return nil, err
+			}
+			if err := unifi.VerifyEcho(payload, created); err != nil {
+				return nil, err
+			}
+			id, _ := created["_id"].(string)
+			name, _ := created["name"].(string)
+			return &web.CreateClientResult{
+				Client: web.UniFiClientOption{
+					ID:      id,
+					Name:    name,
+					Mode:    "file",
+					Enabled: true,
+				},
+				ServerCN: prov.Server.CN,
+				Endpoint: fmt.Sprintf("%s:%d", prov.Peer.ServerIP, prov.Peer.ServerPort),
+			}, nil
+		},
 		SaveAndActivate: func(ctx context.Context, sc config.SavedConfig) error {
 			if controller.IsConfigured() {
 				return web.ErrSetupAlreadyConfigured()
@@ -117,6 +174,10 @@ func newRealSetupBackend(cfg config.Config, controller *daemonController) *web.S
 }
 
 func newDemoSetupBackend(cfg config.Config, controller *daemonController) *web.SetupBackend {
+	existingNames := map[string]bool{
+		"PIA WireGuard (Demo)": true,
+		"PIA EU West (Demo)":   true,
+	}
 	return &web.SetupBackend{
 		ConfigPath:   cfg.ConfigFile,
 		IsConfigured: controller.IsConfigured,
@@ -155,6 +216,26 @@ func newDemoSetupBackend(cfg config.Config, controller *daemonController) *web.S
 				{ID: "us_west", Name: "US West", Country: "US", PortForward: false, ServerCount: 8},
 				{ID: "ca_toronto", Name: "CA Toronto", Country: "CA", PortForward: true, ServerCount: 6},
 				{ID: "nl_amsterdam", Name: "Netherlands", Country: "NL", PortForward: true, ServerCount: 9},
+			}, nil
+		},
+		CreateUniFiClient: func(ctx context.Context, opts web.CreateClientOptions) (*web.CreateClientResult, error) {
+			name, err := unifi.ValidateClientName(opts.ClientName)
+			if err != nil {
+				return nil, err
+			}
+			if existingNames[name] {
+				return nil, fmt.Errorf("WireGuard VPN client %q already exists", name)
+			}
+			existingNames[name] = true
+			return &web.CreateClientResult{
+				Client: web.UniFiClientOption{
+					ID:      "demo-created-001",
+					Name:    name,
+					Mode:    "file",
+					Enabled: true,
+				},
+				ServerCN: "ca-toronto401.privacy.network",
+				Endpoint: "198.51.100.42:1337",
 			}, nil
 		},
 		SaveAndActivate: func(ctx context.Context, sc config.SavedConfig) error {

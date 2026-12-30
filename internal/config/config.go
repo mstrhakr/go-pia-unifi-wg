@@ -38,35 +38,36 @@ const (
 var sitePattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 
 type Config struct {
-	Addr                string
-	LogLevel            slog.Level
-	PIAUsername         string
-	PIAPassword         string
-	PIARegions          []string
-	PIADNS              string
-	PIADNSExplicit      bool
-	UniFiURL            string
-	UniFiAPIKey         string
-	UniFiSite           string
-	UniFiVPNClient      string
-	UniFiCACertPath     string
-	UniFiCertSHA256     string
-	UniFiSelfHosted     bool
-	HealthInterval      time.Duration
-	FailureThreshold    int
-	RefreshInterval     time.Duration
-	RotationCooldown    time.Duration
-	RotateVerifyTimeout time.Duration
-	StaleRxThreshold    time.Duration
-	SyncOnStartup       bool
-	NotifyURL           string
-	NotifyFormat        string
-	NotifyCooldown      time.Duration
-	HTTPTimeout         time.Duration
-	ConfigFile          string
-	DemoMode            bool
-	DemoSetup           bool
-	Missing             []string
+	Addr                  string
+	LogLevel              slog.Level
+	PIAUsername           string
+	PIAPassword           string
+	PIARegions            []string
+	PIADNS                string
+	PIADNSExplicit        bool
+	UniFiURL              string
+	UniFiAPIKey           string
+	UniFiSite             string
+	UniFiVPNClient        string
+	UniFiCACertPath       string
+	UniFiCertSHA256       string
+	UniFiSelfHosted       bool
+	UniFiAutoCreateClient bool
+	HealthInterval        time.Duration
+	FailureThreshold      int
+	RefreshInterval       time.Duration
+	RotationCooldown      time.Duration
+	RotateVerifyTimeout   time.Duration
+	StaleRxThreshold      time.Duration
+	SyncOnStartup         bool
+	NotifyURL             string
+	NotifyFormat          string
+	NotifyCooldown        time.Duration
+	HTTPTimeout           time.Duration
+	ConfigFile            string
+	DemoMode              bool
+	DemoSetup             bool
+	Missing               []string
 }
 
 // IsConfigured reports whether all required VPN and UniFi settings are present (or DemoMode is active).
@@ -249,6 +250,10 @@ func LoadFrom(mode Mode, getenv func(string) string, readFile func(string) ([]by
 	cfg.UniFiCertSHA256 = strings.TrimSpace(getenv("UNIFI_CERT_SHA256"))
 
 	cfg.UniFiSelfHosted, err = parseBoolEnv(getenv, "UNIFI_SELF_HOSTED", false)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.UniFiAutoCreateClient, err = parseBoolEnv(getenv, "UNIFI_AUTO_CREATE_CLIENT", false)
 	if err != nil {
 		return Config{}, err
 	}

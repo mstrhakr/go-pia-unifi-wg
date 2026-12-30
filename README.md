@@ -51,11 +51,12 @@ The status dashboard listens on `http://127.0.0.1:8080` (configurable via `APP_P
 
 | Flag | Description |
 | --- | --- |
-| `-init-conf` | Print a valid throwaway WireGuard `.conf` (fresh X25519 keys) for initial UniFi client upload. |
+| `-init-conf` | Print a valid throwaway WireGuard `.conf` (fresh X25519 keys) for manual/offline UniFi client upload. |
+| `-init-client` | Create a new `file`-mode WireGuard VPN client on UniFi populated with live PIA credentials (supports `-dry-run`). |
 | `-list-regions` | Fetch and print PIA's live WireGuard region IDs, names, countries, and server counts. |
 | `-diagnose` | Probe TLS cert, verify `X-API-KEY`, list redacted WireGuard clients and `vpn/connections` fields. |
 | `-once` | Run a single provisioning + update cycle and exit. |
-| `-dry-run` | With `-once`, register with PIA and print redacted UniFi changes without writing. |
+| `-dry-run` | With `-once` or `-init-client`, register with PIA and print redacted UniFi changes without writing. |
 | `-healthcheck` | Query local `/healthz` endpoint (used by Docker `HEALTHCHECK`). |
 | `-version` | Print build version, commit, and date. |
 
@@ -65,7 +66,7 @@ If you start the container with no PIA/UniFi environment variables set, it autom
 
 1. **UniFi & TLS:** Probe your console's TLS certificate, verify its SHA-256 fingerprint, and test your local `X-API-KEY`.
 2. **PIA & Regions:** Verify your PIA credentials and pick one or more WireGuard regions from the live server list.
-3. **Client & Save/Export:** Choose a discovered WireGuard client (or enter its name/`_id`), optionally configure webhook notifications, and either:
+3. **Client & Save/Export:** Choose a discovered WireGuard client, **create a new `file`-mode client directly on UniFi** (no throwaway `.conf` upload needed — remember to attach Policy-Based Routes afterward), optionally configure webhook notifications, and either:
    - **Save & Start Watchdog** (when a writable `/config` volume is mounted) — writes `config.json` with mode `0600` and transitions straight into active watchdog mode without restarting, or
    - **Generate `.env` / Compose Export** (when running `read_only: true` with no volume mount) — copies all non-secret values with placeholders for secrets so credentials are never echoed in HTML or logs.
 
@@ -86,6 +87,7 @@ Secrets also support Docker-secret `*_FILE` variants: `PIA_USERNAME_FILE`, `PIA_
 | `UNIFI_API_KEY` | Yes | — | Local UniFi API key (`X-API-KEY`). |
 | `UNIFI_SITE` | No | `default` | UniFi site identifier. |
 | `UNIFI_VPN_CLIENT` | Yes | — | Target WireGuard VPN client exact `name` or `_id`. |
+| `UNIFI_AUTO_CREATE_CLIENT` | No | `false` | Opt-in: automatically create a `file`-mode WireGuard VPN client if `UNIFI_VPN_CLIENT` is missing. |
 | `UNIFI_CERT_SHA256` | Recommended | — | Pinned leaf certificate SHA-256 fingerprint. |
 | `UNIFI_CA_CERT_PATH` | Optional | — | Path to PEM file containing pinned leaf cert or private CA. |
 | `UNIFI_SELF_HOSTED` | No | `false` | Set `true` for standalone self-hosted Network controllers (omits `/proxy/network`). |

@@ -66,6 +66,21 @@ func (c *demoUniFiClient) UpdateNetwork(ctx context.Context, id string, entry ma
 	return entry, nil
 }
 
+func (c *demoUniFiClient) CreateNetwork(ctx context.Context, entry map[string]any) (map[string]any, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	created := make(map[string]any, len(entry)+1)
+	for k, v := range entry {
+		created[k] = v
+	}
+	created["_id"] = "demo-created-001"
+	c.row = created
+	if name, ok := created["name"].(string); ok && name != "" {
+		c.name = name
+	}
+	return created, nil
+}
+
 func (c *demoUniFiClient) VPNConnections(ctx context.Context) ([]unifi.VPNConnection, error) {
 	rx := int64(14 * 1024 * 1024)
 	tx := int64(3 * 1024 * 1024)

@@ -11,6 +11,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"math/big"
 	"net"
 	"net/http"
@@ -455,4 +456,139 @@ func TestAssessRowHydratesMetadata(t *testing.T) {
 			t.Fatalf("unexpected manual assessment (%T): %+v", portVal, aManual)
 		}
 	}
+}
+
+func TestCreateNetworkAndPayloadValidation(t *testing.T) {
+	keys, _ := pia.GenerateKeyPair()
+	srvKeys, _ := pia.GenerateKeyPair()
+	conf := pia.BuildConfigWithServer(keys, pia.AddKeyResult{
+		PeerIP:     "10.50.0.2",
+		ServerKey:  srvKeys.PublicKey,
+		ServerIP:   "198.51.100.7",
+		ServerPort: 1337,
+	}, "10.0.0.243", "US East", "us-east401.privacy.network")
+
+	payload, err := NewFileModeWireGuardClient("  PIA US East  ", conf, "", "10.50.0.2")
+	if err != nil {
+		t.Fatalf("NewFileModeWireGuardClient error = %v", err)
+	}
+	if payload["name"] != "PIA US East" || payload["purpose"] != "vpn-client" || payload["vpn_type"] != "wireguard-client" || payload["wireguard_client_mode"] != "file" {
+		t.Fatalf("unexpected payload metadata: %#v", payload)
+	}
+	if payload["ip_subnet"] != "10.50.0.2/32" || payload["enabled"] != true {
+		t.Fatalf("unexpected payload address/enabled: %#v", payload)
+	}
+	if _, err := NewFileModeWireGuardClient("bad\nname", conf, "", "10.50.0.2"); err == nil {
+		t.Fatal("expected error for control char in client name")
+	}
+	if _, err := NewFileModeWireGuardClient("PIA", conf, "", "not-an-ip"); err == nil {
+		t.Fatal("expected error for invalid peer IP")
+	}
+	if _, err := NewFileModeWireGuardClient("PIA", "invalid conf", "", "10.50.0.2"); err == nil {
+		t.Fatal("expected error for invalid WireGuard conf")
+	}
+
+	var gotPath, gotMethod string
+	var status int = http.StatusOK
+	var respBody map[string]any
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		gotMethod = r.Method
+		w.WriteHeader(status)
+		_ = json.NewEncoder(w).Encode(respBody)
+	}))
+	defer srv.Close()
+
+	_, fp := certFingerprintFromServer(t, srv)
+	client, err := NewClient(Options{
+		BaseURL:    srv.URL,
+		APIKey:     "local-key",
+		Site:       "default",
+		CertSHA256: fp,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Reject _id in create payload.
+	badInput := map[string]any{"_id": "abc", "name": "PIA"}
+	if _, err := client.CreateNetwork(context.Background(), badInput); err == nil {
+		t.Fatal("expected error when create payload includes _id")
+	}
+
+	// UniFi OS path (array envelope).
+	respBody = map[string]any{
+		"meta": map[string]any{"rc": "ok"},
+		"data": []map[string]any{cloneWithID(payload, "67f1a2b3-c4d5-6e7f-8a9b-0c1d2e3f4a5b")},
+	}
+	created, err := client.CreateNetwork(context.Background(), payload)
+	if err != nil {
+		t.Fatalf("CreateNetwork failed: %v", err)
+	}
+	if gotMethod != http.MethodPost || gotPath != "/proxy/network/api/s/default/rest/networkconf" {
+		t.Fatalf("got %s %s", gotMethod, gotPath)
+	}
+	if err := VerifyEcho(payload, created); err != nil {
+		t.Fatalf("VerifyEcho failed: %v", err)
+	}
+	if _, err := AssessRow(created); err != nil {
+		t.Fatalf("AssessRow(created) failed: %v", err)
+	}
+
+	// Self-hosted path omits /proxy/network.
+	client.SelfHosted = true
+	if _, err := client.CreateNetwork(context.Background(), payload); err != nil {
+		t.Fatalf("self-hosted CreateNetwork failed: %v", err)
+	}
+	if gotPath != "/api/s/default/rest/networkconf" {
+		t.Fatalf("self-hosted path = %q", gotPath)
+	}
+
+	// meta.rc != "ok" rejected.
+	respBody = map[string]any{"meta": map[string]any{"rc": "error", "msg": "api.err.Invalid"}, "data": []any{}}
+	if _, err := client.CreateNetwork(context.Background(), payload); err == nil {
+		t.Fatal("expected error when meta.rc != ok")
+	}
+
+	// HTTP 401 rejected.
+	status = http.StatusUnauthorized
+	if _, err := client.CreateNetwork(context.Background(), payload); err == nil {
+		t.Fatal("expected error on HTTP 401")
+	}
+
+	// Missing/invalid _id rejected.
+	status = http.StatusOK
+	respBody = map[string]any{"meta": map[string]any{"rc": "ok"}, "data": []map[string]any{{"name": "no-id"}}}
+	if _, err := client.CreateNetwork(context.Background(), payload); err == nil {
+		t.Fatal("expected error when created row omits _id")
+	}
+}
+
+func TestFindWireGuardClientNotFoundSentinel(t *testing.T) {
+	networks := []map[string]any{
+		{"_id": "lan1", "name": "Default LAN", "purpose": "corporate"},
+	}
+	if _, err := FindWireGuardClient(networks, "PIA Missing"); !errors.Is(err, ErrClientNotFound) {
+		t.Fatalf("expected ErrClientNotFound, got %v", err)
+	}
+	// Colliding with a non-WG network must NOT wrap ErrClientNotFound.
+	if _, err := FindWireGuardClient(networks, "Default LAN"); err == nil || errors.Is(err, ErrClientNotFound) {
+		t.Fatalf("expected non-ErrClientNotFound collision error, got %v", err)
+	}
+}
+
+func cloneWithID(src map[string]any, id string) map[string]any {
+	out := make(map[string]any, len(src)+1)
+	for k, v := range src {
+		out[k] = v
+	}
+	out["_id"] = id
+	return out
+}
+
+func certFingerprintFromServer(t *testing.T, srv *httptest.Server) ([]byte, string) {
+	t.Helper()
+	raw := srv.Certificate().Raw
+	sum := sha256.Sum256(raw)
+	return raw, formatFingerprint(sum[:])
 }

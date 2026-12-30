@@ -174,6 +174,49 @@ func (c *Client) UpdateNetwork(ctx context.Context, id string, entry map[string]
 	return nil, nil
 }
 
+// CreateNetwork POSTs a new networkconf row to UniFi and validates the returned _id.
+func (c *Client) CreateNetwork(ctx context.Context, entry map[string]any) (map[string]any, error) {
+	if len(entry) == 0 {
+		return nil, errors.New("networkconf payload is required")
+	}
+	if rawID, ok := entry["_id"]; ok && rawID != nil && strings.TrimSpace(fmt.Sprint(rawID)) != "" {
+		return nil, errors.New("networkconf create payload must not include _id")
+	}
+	body, err := json.Marshal(entry)
+	if err != nil {
+		return nil, fmt.Errorf("encode networkconf row: %w", err)
+	}
+	path := fmt.Sprintf("%s/api/s/%s/rest/networkconf", c.prefix(), url.PathEscape(c.site()))
+	raw, status, err := c.do(ctx, http.MethodPost, path, body)
+	if err != nil {
+		return nil, err
+	}
+	data, err := unwrapEnvelope(http.MethodPost, path, status, raw)
+	if err != nil {
+		return nil, err
+	}
+	var created map[string]any
+	var rows []map[string]any
+	if err := decodeUseNumber(data, &rows); err == nil {
+		if len(rows) > 0 {
+			created = rows[0]
+		}
+	} else {
+		var single map[string]any
+		if err := decodeUseNumber(data, &single); err == nil {
+			created = single
+		}
+	}
+	if created == nil {
+		return nil, errors.New("UniFi create response did not return a networkconf row")
+	}
+	id := rowString(created, "_id")
+	if !idPattern.MatchString(id) {
+		return nil, fmt.Errorf("UniFi create response returned missing or invalid _id %q", id)
+	}
+	return created, nil
+}
+
 // VPNConnections polls the v2 endpoint for active VPN client status and optional counters.
 func (c *Client) VPNConnections(ctx context.Context) ([]VPNConnection, error) {
 	path := fmt.Sprintf("%s/v2/api/site/%s/vpn/connections", c.prefix(), url.PathEscape(c.site()))

@@ -56,6 +56,56 @@ type fileModeMeta struct {
 	region   string
 }
 
+// ErrClientNotFound is returned by FindWireGuardClient when no WireGuard VPN client matches the selector.
+var ErrClientNotFound = errors.New("WireGuard VPN client not found")
+
+// ValidateClientName trims and validates a UniFi WireGuard VPN client display name.
+func ValidateClientName(raw string) (string, error) {
+	name := strings.TrimSpace(raw)
+	if name == "" {
+		return "", errors.New("VPN client name is required")
+	}
+	if utf8.RuneCountInString(name) > 64 {
+		return "", errors.New("VPN client name must be at most 64 characters")
+	}
+	if hasControlRune(name) {
+		return "", errors.New("VPN client name must not contain control characters")
+	}
+	return name, nil
+}
+
+// NewFileModeWireGuardClient constructs a minimal file-mode networkconf payload
+// populated with validated PIA WireGuard credentials for CreateNetwork.
+func NewFileModeWireGuardClient(name, renderedConf, filename, peerIP string) (map[string]any, error) {
+	cleanName, err := ValidateClientName(name)
+	if err != nil {
+		return nil, err
+	}
+	cleanIP := strings.TrimSpace(peerIP)
+	if !pia.IsIPv4(cleanIP) {
+		return nil, fmt.Errorf("invalid WireGuard peer IPv4 address %q", peerIP)
+	}
+	if _, err := assessFileModeRow(map[string]any{
+		"wireguard_client_configuration_file": renderedConf,
+	}); err != nil {
+		return nil, fmt.Errorf("invalid WireGuard config: %w", err)
+	}
+	cleanFile := strings.TrimSpace(filename)
+	if cleanFile == "" {
+		cleanFile = pia.ConfigFileName("pia")
+	}
+	return map[string]any{
+		"name":                                cleanName,
+		"purpose":                             "vpn-client",
+		"vpn_type":                            "wireguard-client",
+		"wireguard_client_mode":               "file",
+		"wireguard_client_configuration_file": renderedConf,
+		"wireguard_client_configuration_filename": cleanFile,
+		"ip_subnet": cleanIP + "/32",
+		"enabled":   true,
+	}, nil
+}
+
 // FindWireGuardClient locates a WireGuard VPN client row by exact _id or name.
 func FindWireGuardClient(networks []map[string]any, selector string) (map[string]any, error) {
 	var wgRows []map[string]any
@@ -80,9 +130,9 @@ func FindWireGuardClient(networks []map[string]any, selector string) (map[string
 		available = append(available, fmt.Sprintf("%q (%s)", rowString(row, "name"), rowString(row, "_id")))
 	}
 	if len(available) == 0 {
-		return nil, fmt.Errorf("no WireGuard VPN client matching %q found (no WireGuard VPN clients exist on this site)", selector)
+		return nil, fmt.Errorf("%w: no client matching %q (no WireGuard VPN clients exist on this site)", ErrClientNotFound, selector)
 	}
-	return nil, fmt.Errorf("no WireGuard VPN client matching %q found; available: %s", selector, strings.Join(available, ", "))
+	return nil, fmt.Errorf("%w: no client matching %q; available: %s", ErrClientNotFound, selector, strings.Join(available, ", "))
 }
 
 // AssessRow verifies that a WireGuard VPN client row can be safely round-tripped without erasing secrets.

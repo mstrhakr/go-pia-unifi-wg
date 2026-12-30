@@ -74,6 +74,17 @@ func (c *daemonController) TriggerRotate(ctx context.Context, reason string) err
 	return active.TriggerRotate(ctx, reason)
 }
 
+func (c *daemonController) CreateClient(ctx context.Context) error {
+	c.mu.RLock()
+	active := c.active
+	c.mu.RUnlock()
+	if active == nil {
+		return errors.New("daemon is not configured")
+	}
+	_, err := active.CreateClient(ctx, "manual_create", false)
+	return err
+}
+
 func (c *daemonController) Activate(newCfg config.Config) error {
 	c.mu.Lock()
 	if c.active != nil {

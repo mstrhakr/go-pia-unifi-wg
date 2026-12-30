@@ -26,6 +26,17 @@ type StateProvider func() watchdog.Snapshot
 // RotateFunc triggers an on-demand rotation.
 type RotateFunc func(ctx context.Context, reason string) error
 
+// CreateClientFunc creates the missing UniFi WireGuard VPN client on demand.
+type CreateClientFunc func(ctx context.Context) error
+
+// HandlerOptions configures optional callbacks and Setup Wizard support for the web handler.
+type HandlerOptions struct {
+	State        StateProvider
+	Rotate       RotateFunc
+	CreateClient CreateClientFunc
+	Setup        *SetupBackend
+}
+
 type eventView struct {
 	TimeText string
 	Level    string
@@ -43,6 +54,7 @@ type statusView struct {
 	HasCounters      bool
 	CountersText     string
 	DisableRotate    bool
+	CanCreateClient  bool
 	Events           []eventView
 }
 
@@ -54,11 +66,21 @@ type pageView struct {
 
 // Handler builds the HTTP handler for the status dashboard, rotation action, and /healthz endpoint.
 func Handler(state StateProvider, rotate RotateFunc) http.Handler {
-	return HandlerWithSetup(state, rotate, nil)
+	return HandlerWithOptions(HandlerOptions{State: state, Rotate: rotate})
 }
 
 // HandlerWithSetup builds the HTTP handler with optional guided Setup Wizard routes active only while unconfigured.
 func HandlerWithSetup(state StateProvider, rotate RotateFunc, setup *SetupBackend) http.Handler {
+	return HandlerWithOptions(HandlerOptions{State: state, Rotate: rotate, Setup: setup})
+}
+
+// HandlerWithOptions builds the HTTP handler with full dashboard, client-creation, and Setup Wizard options.
+func HandlerWithOptions(opts HandlerOptions) http.Handler {
+	state := opts.State
+	rotate := opts.Rotate
+	createClient := opts.CreateClient
+	setup := opts.Setup
+
 	pages := template.Must(template.ParseFS(content, "templates/*.html", "templates/partials/*.html"))
 	assets, err := fs.Sub(content, "static")
 	if err != nil {
@@ -74,6 +96,7 @@ func HandlerWithSetup(state StateProvider, rotate RotateFunc, setup *SetupBacken
 		var buf bytes.Buffer
 		view := buildView(snap)
 		view.DisableRotate = rotate == nil
+		view.CanCreateClient = createClient != nil
 		if err := pages.ExecuteTemplate(&buf, name, view); err != nil {
 			http.Error(w, "Unable to render page", http.StatusInternalServerError)
 			return
@@ -102,6 +125,7 @@ func HandlerWithSetup(state StateProvider, rotate RotateFunc, setup *SetupBacken
 		snap := state()
 		view := buildView(snap)
 		view.DisableRotate = rotate == nil
+		view.CanCreateClient = createClient != nil
 		var buf bytes.Buffer
 		if err := pages.ExecuteTemplate(&buf, "page", pageView{SetupMode: false, Status: view}); err != nil {
 			http.Error(w, "Unable to render page", http.StatusInternalServerError)
@@ -124,6 +148,25 @@ func HandlerWithSetup(state StateProvider, rotate RotateFunc, setup *SetupBacken
 			ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
 			defer cancel()
 			if err := rotate(ctx, "manual"); err != nil && !errors.Is(err, watchdog.ErrRotationInProgress) {
+				// Error is recorded in the snapshot and rendered inside the status alert banner.
+			}
+		}
+		if r.Header.Get("HX-Request") == "true" {
+			w.Header().Set("Vary", "HX-Request")
+			renderTemplate(w, "status", state())
+			return
+		}
+		http.Redirect(w, r, "/", http.StatusSeeOther)
+	})
+	mux.HandleFunc("POST /actions/create-client", func(w http.ResponseWriter, r *http.Request) {
+		if !isSameOrigin(r) {
+			http.Error(w, "Cross-origin request rejected", http.StatusForbidden)
+			return
+		}
+		if createClient != nil {
+			ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
+			defer cancel()
+			if err := createClient(ctx); err != nil && !errors.Is(err, watchdog.ErrRotationInProgress) {
 				// Error is recorded in the snapshot and rendered inside the status alert banner.
 			}
 		}

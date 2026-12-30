@@ -36,10 +36,11 @@ func main() {
 	healthcheck := flag.Bool("healthcheck", false, "check the running service and exit")
 	showVersion := flag.Bool("version", false, "print build version and exit")
 	initConf := flag.Bool("init-conf", false, "print a valid throwaway WireGuard .conf for initial UniFi VPN client setup and exit")
+	initClient := flag.Bool("init-client", false, "create a new file-mode WireGuard VPN client on UniFi populated with live PIA credentials and exit")
 	listRegions := flag.Bool("list-regions", false, "fetch and print available PIA WireGuard regions and exit")
 	diagnose := flag.Bool("diagnose", false, "inspect UniFi TLS cert, API key, WireGuard clients, and vpn/connections schema without modifying anything")
 	once := flag.Bool("once", false, "run a single rotation cycle and exit")
-	dryRun := flag.Bool("dry-run", false, "when used with -once, register with PIA and print redacted UniFi changes without writing")
+	dryRun := flag.Bool("dry-run", false, "when used with -once or -init-client, register with PIA and print redacted UniFi changes without writing")
 	flag.Parse()
 
 	if *showVersion {
@@ -96,7 +97,7 @@ func main() {
 	switch {
 	case *diagnose:
 		cfg, err = config.Load(config.ModeDiagnose)
-	case *once:
+	case *once || *initClient:
 		cfg, err = config.Load(config.ModeOnce)
 	default:
 		cfg, err = config.LoadDaemon()
@@ -113,6 +114,8 @@ func main() {
 	switch {
 	case *diagnose:
 		err = runDiagnose(ctx, cfg)
+	case *initClient:
+		err = runInitClient(ctx, cfg, logger, *dryRun)
 	case *once:
 		err = runOnce(ctx, cfg, logger, *dryRun)
 	default:
@@ -224,6 +227,45 @@ func runOnce(ctx context.Context, cfg config.Config, logger *slog.Logger, dryRun
 	return nil
 }
 
+func runInitClient(ctx context.Context, cfg config.Config, logger *slog.Logger, dryRun bool) error {
+	uniFiClient, err := newUniFiClient(cfg)
+	if err != nil {
+		return err
+	}
+	networks, err := uniFiClient.ListNetworks(ctx)
+	if err != nil {
+		return fmt.Errorf("list UniFi networks: %w", err)
+	}
+	if existing, err := unifi.FindWireGuardClient(networks, cfg.UniFiVPNClient); err == nil {
+		if a, aErr := unifi.AssessRow(existing); aErr == nil {
+			fmt.Printf("WireGuard VPN client %q already exists (id=%s, mode=%s, enabled=%v). No duplicate created.\n",
+				a.Name, a.ID, a.Mode, a.Enabled)
+		} else {
+			fmt.Printf("WireGuard VPN client %q already exists (assessment warning: %v). No duplicate created.\n",
+				cfg.UniFiVPNClient, aErr)
+		}
+		return nil
+	} else if !errors.Is(err, unifi.ErrClientNotFound) {
+		return err
+	}
+
+	piaClient := pia.NewClient(cfg.HTTPTimeout)
+	d := watchdog.New(cfg, piaClient, uniFiClient, logger)
+	assessment, err := d.CreateClient(ctx, "init-client", dryRun)
+	if err != nil {
+		return err
+	}
+	if dryRun {
+		fmt.Printf("Dry run succeeded (UniFi was not modified). Would create WireGuard client %q (mode=file, region=%s, server=%s, endpoint=%s).\n",
+			assessment.Name, assessment.CurrentRegion, assessment.CurrentServerCN, assessment.CurrentEndpoint)
+		return nil
+	}
+	fmt.Printf("Created WireGuard VPN client %q (id=%s, mode=%s, server=%s, endpoint=%s).\n",
+		assessment.Name, assessment.ID, assessment.Mode, assessment.CurrentServerCN, assessment.CurrentEndpoint)
+	fmt.Println("Reminder: attach any desired Policy-Based Routes under UniFi Network -> Settings -> Routing -> Policy-Based Routes.")
+	return nil
+}
+
 func runDaemon(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 	var (
 		handler    http.Handler
@@ -266,7 +308,12 @@ func runDaemon(ctx context.Context, cfg config.Config, logger *slog.Logger) erro
 			}, cfg.SyncOnStartup)
 			setupBackend = newRealSetupBackend(cfg, controller)
 		}
-		handler = web.HandlerWithSetup(controller.Snapshot, controller.TriggerRotate, setupBackend)
+		handler = web.HandlerWithOptions(web.HandlerOptions{
+			State:        controller.Snapshot,
+			Rotate:       controller.TriggerRotate,
+			CreateClient: controller.CreateClient,
+			Setup:        setupBackend,
+		})
 
 	default:
 		uniFiClient, err := newUniFiClient(cfg)
@@ -283,7 +330,14 @@ func runDaemon(ctx context.Context, cfg config.Config, logger *slog.Logger) erro
 			defer close(daemonDone)
 			daemon.Run(ctx)
 		}()
-		handler = web.Handler(daemon.Snapshot, daemon.TriggerRotate)
+		handler = web.HandlerWithOptions(web.HandlerOptions{
+			State:  daemon.Snapshot,
+			Rotate: daemon.TriggerRotate,
+			CreateClient: func(ctx context.Context) error {
+				_, err := daemon.CreateClient(ctx, "manual_create", false)
+				return err
+			},
+		})
 	}
 
 	server := &http.Server{
