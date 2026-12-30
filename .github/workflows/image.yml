@@ -56,7 +56,23 @@ jobs:
           load: true
           push: false
           provenance: false
-          tags: release-candidate:build
+          tags: release-candidate:amd64
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ inputs.sha }}
+            org.opencontainers.image.version=${{ inputs.tag }}
+          build-args: |
+            VERSION=${{ inputs.tag }}
+            COMMIT=${{ inputs.sha }}
+            BUILD_DATE=${{ steps.metadata.outputs.date }}
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
+        with:
+          context: .
+          platforms: linux/arm64
+          load: true
+          push: false
+          provenance: false
+          tags: release-candidate:arm64
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.revision=${{ inputs.sha }}
@@ -66,15 +82,20 @@ jobs:
             COMMIT=${{ inputs.sha }}
             BUILD_DATE=${{ steps.metadata.outputs.date }}
       - run: |
-          docker run -d --name smoke --read-only --cap-drop ALL --security-opt no-new-privileges release-candidate:build
+          docker run -d --name smoke --read-only --cap-drop ALL --security-opt no-new-privileges release-candidate:amd64
           trap 'docker logs smoke; docker rm -f smoke' EXIT
           node scripts/container-smoke.mjs
-          node scripts/scan-image.mjs release-candidate:build
-          docker save -o "$RUNNER_TEMP/image.tar" release-candidate:build
+          node scripts/verify-image-arch.mjs release-candidate:amd64 amd64
+          node scripts/verify-image-arch.mjs release-candidate:arm64 arm64
+          node scripts/scan-image.mjs release-candidate:amd64
+          node scripts/scan-image.mjs release-candidate:arm64
+          mkdir -p "$RUNNER_TEMP/images"
+          docker save -o "$RUNNER_TEMP/images/image-amd64.tar" release-candidate:amd64
+          docker save -o "$RUNNER_TEMP/images/image-arm64.tar" release-candidate:arm64
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: image-${{ inputs.tag }}
-          path: ${{ runner.temp }}/image.tar
+          path: ${{ runner.temp }}/images
           retention-days: 7
 
   publish:
@@ -92,7 +113,10 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: image-${{ inputs.tag }}
-          path: image
+          path: images
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
+        with:
+          version: v0.39.0
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550
         with:
           registry: ghcr.io
@@ -110,12 +134,19 @@ jobs:
           set -euo pipefail
           image="ghcr.io/${REPOSITORY,,}"
           [[ "$ALIAS" =~ ^(latest|beta|rc|dev)$ ]]
-          docker load -i image/image.tar
+          docker load -i images/image-amd64.tar
+          docker load -i images/image-arm64.tar
+          expected_amd64="$(docker image inspect release-candidate:amd64 --format '{{.Id}}')"
+          expected_arm64="$(docker image inspect release-candidate:arm64 --format '{{.Id}}')"
           existing=false
-          if docker manifest inspect --verbose "$image:$TAG" > manifest.json 2> manifest-error.txt; then
-            expected="$(docker image inspect release-candidate:build --format '{{.Id}}')"
-            test "$(jq -r '.SchemaV2Manifest.config.digest' manifest.json)" = "$expected"
-            digest="$(jq -r '.Descriptor.digest' manifest.json)"
+          if docker buildx imagetools inspect --format '{{json .Manifest}}' "$image:$TAG" > manifest.json 2> manifest-error.txt; then
+            amd64_digest="$(jq -r '(.manifests // [])[] | select(.platform.os=="linux" and .platform.architecture=="amd64") | .digest' manifest.json | head -n 1)"
+            arm64_digest="$(jq -r '(.manifests // [])[] | select(.platform.os=="linux" and .platform.architecture=="arm64") | .digest' manifest.json | head -n 1)"
+            test -n "$amd64_digest"
+            test -n "$arm64_digest"
+            test "$(docker buildx imagetools inspect --raw "$image@$amd64_digest" | jq -r '.config.digest')" = "$expected_amd64"
+            test "$(docker buildx imagetools inspect --raw "$image@$arm64_digest" | jq -r '.config.digest')" = "$expected_arm64"
+            digest="$(jq -r '.digest' manifest.json)"
             existing=true
           elif ! grep -Eq 'manifest unknown|no such manifest|name unknown|not found' manifest-error.txt; then
             owner="${REPOSITORY%%/*}"
@@ -127,20 +158,23 @@ jobs:
             if [[ ! "$status" =~ 404 ]]; then cat manifest-error.txt; exit 1; fi
           fi
           if [[ "$existing" = false ]]; then
-            docker tag release-candidate:build "$image:$TAG"
-            docker push "$image:$TAG"
-            digest="$(docker image inspect "$image:$TAG" --format '{{index .RepoDigests 0}}')"
-            digest="${digest##*@}"
+            docker tag release-candidate:amd64 "$image:$TAG-amd64"
+            docker tag release-candidate:arm64 "$image:$TAG-arm64"
+            docker push "$image:$TAG-amd64"
+            docker push "$image:$TAG-arm64"
+            amd64_ref="$(docker image inspect "$image:$TAG-amd64" --format '{{index .RepoDigests 0}}')"
+            arm64_ref="$(docker image inspect "$image:$TAG-arm64" --format '{{index .RepoDigests 0}}')"
+            docker buildx imagetools create --tag "$image:$TAG" "$amd64_ref" "$arm64_ref"
+            digest="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$image:$TAG")"
           fi
           [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
           current="$(gh api "repos/$REPOSITORY/commits/main" --jq .sha)"
           if [[ "$CHANNEL" != dev || "$current" = "$SHA" ]]; then
-            docker tag release-candidate:build "$image:$ALIAS"
-            docker push "$image:$ALIAS"
+            docker buildx imagetools create --tag "$image:$ALIAS" "$image@$digest"
           fi
           echo "image=$image" >> "$GITHUB_OUTPUT"
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
-          printf 'Image: `%s@%s`\n' "$image" "$digest" >> "$GITHUB_STEP_SUMMARY"
+          printf 'Image: `%s@%s` (`linux/amd64`, `linux/arm64`)\n' "$image" "$digest" >> "$GITHUB_STEP_SUMMARY"
 
   attest:
     needs: publish

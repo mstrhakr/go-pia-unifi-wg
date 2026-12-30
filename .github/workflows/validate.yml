@@ -160,7 +160,17 @@ jobs:
           docker run -d --name smoke --read-only --cap-drop ALL --security-opt no-new-privileges go-template:ci
           trap 'docker logs smoke; docker rm -f smoke' EXIT
           node scripts/container-smoke.mjs
+      - run: node scripts/verify-image-arch.mjs go-template:ci amd64
       - run: node scripts/scan-image.mjs go-template:ci
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
+        with:
+          context: .
+          push: false
+          load: true
+          tags: go-template:ci-arm64
+          platforms: linux/arm64
+      - run: node scripts/verify-image-arch.mjs go-template:ci-arm64 arm64
+      - run: node scripts/scan-image.mjs go-template:ci-arm64
 
   security:
     if: inputs.security
